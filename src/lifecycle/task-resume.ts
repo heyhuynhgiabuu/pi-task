@@ -142,7 +142,8 @@ export function resolveTaskResume({
       taskParams,
       id: entry.id,
       sessionName: entry.sessionName,
-      resume: true,
+      // A run that failed before submission never created a child conversation.
+      resume: entry.conversationId !== undefined,
       backend: "durable",
       ...(entry.cwd !== undefined ? { persistedTaskCwd: entry.cwd } : {}),
     };

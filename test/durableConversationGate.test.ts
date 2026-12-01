@@ -8,6 +8,7 @@ import type { AgentConfig } from "../src/helpers.js";
 import {
 	evaluateDurableConversationGate,
 	prepareTaskExecution,
+	reopensChildSession,
 } from "../src/lifecycle/task-preparation.js";
 
 const agent: AgentConfig = {
@@ -138,4 +139,31 @@ test("prepareTaskExecution rejects a conversation under the durable preference",
 	} finally {
 		rmSync(artifactsDir, { recursive: true, force: true });
 	}
+});
+
+test("a resumed child gets only the new request; a fresh session still gets the first-launch contract", async () => {
+	const artifactsDir = mkdtempSync(join(tmpdir(), "pi-task-resume-prompt-"));
+	try {
+		const prepared = await prepareTaskExecution({
+			taskParams: { agent_type: "general", prompt: "continue past the ceiling", description: "resume" },
+			agent: { name: "general", skills: [] } as unknown as AgentConfig,
+			ctx: { cwd: artifactsDir, isProjectTrusted: () => true } as unknown as ExtensionContext,
+			artifactsDir,
+			id: "t-resume-1",
+		});
+		assert(prepared.kind === "continue");
+		assert.match(prepared.promptContent, /## Handoff integrity/);
+		assert.equal(prepared.followUpPrompt, "continue past the ceiling");
+	} finally {
+		rmSync(artifactsDir, { recursive: true, force: true });
+	}
+
+	// Terminal backends reopen the --session file; a durable task reopens its child.
+	assert.equal(reopensChildSession({ resume: true, selectedBackend: "tmux" }), true);
+	assert.equal(reopensChildSession({ resume: true, selectedBackend: "herdr" }), true);
+	assert.equal(reopensChildSession({ resume: true, selectedBackend: "durable", resumeBackend: "durable" }), true);
+	// The SDK backend and a terminal task relaunched on durable start fresh sessions.
+	assert.equal(reopensChildSession({ resume: true, selectedBackend: "sdk" }), false);
+	assert.equal(reopensChildSession({ resume: true, selectedBackend: "durable" }), false);
+	assert.equal(reopensChildSession({ resume: false, selectedBackend: "tmux" }), false);
 });

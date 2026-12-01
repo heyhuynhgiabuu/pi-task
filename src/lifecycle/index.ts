@@ -58,6 +58,7 @@ export {
   durableConversationRejection,
   materializeTaskExecution,
   prepareTaskExecution,
+  reopensChildSession,
 } from "./task-preparation.js";
 export type {
   TaskMaterializationOptions,

@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-02
+
+### Fixed
+
+- Resuming a settled child with `task_id` or `conversation_id` (for example after it hit its timeout ceiling) now sends only the new request and its parent context when the launch reopens the child's session (tmux/HerdR `--session`, or a durable task that reached submission). It used to resend the full first-launch contract (`Handoff integrity`, workspace scope, report instructions) into a session that already had it. A resume that starts a fresh session (SDK backend, a terminal task relaunched on the durable backend, or a durable task that failed before submission) still gets the full contract.
+
+### Added
+
+- **Fallback model is visible on success:** a durable or SDK task that finished on a later model in its `models:` chain appends `[pi-task] Finished on fallback model <model> after:` with each earlier model's failure, so the parent knows a weaker model may have answered. Previously the attempt trail appeared only when the whole chain failed. A durable task recovered after a Pi restart does not carry the notice, because the trail is held in memory by the run that died. An empty fallback answer is still reported as missing output rather than hidden behind the notice.
+
 ## [0.18.0] - 2026-11-26
 
 ### Changed

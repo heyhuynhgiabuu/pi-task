@@ -8,10 +8,11 @@ import {
 } from "../helpers.js";
 import { resolveAgentSkillPaths } from "../subagent/skills.js";
 import { isValidBackendPreference, resolveRequestedBackendKind } from "../subagent/selectBackend.js";
+import type { ExecutionBackendKind } from "../subagent/terminalBackend.js";
 import { hasTmux } from "../subagent/tmux.js";
 import type { TaskStartRequest } from "../task-control.js";
 import { resolveTaskCwd } from "../task-cwd.js";
-import { buildTaskPrompt } from "../tool/index.js";
+import { buildTaskFollowUpPrompt, buildTaskPrompt } from "../tool/index.js";
 
 export interface TaskPreparationResult {
   content: [{ type: "text"; text: string }];
@@ -27,6 +28,12 @@ export type TaskPreparationResolution =
       descText: string;
       isBackground: boolean;
       promptContent: string;
+      /**
+       * Sent instead of `promptContent` only when the launch reopens a child
+       * session that already holds the first contract; the caller decides,
+       * because that depends on the backend selected after preparation.
+       */
+      followUpPrompt: string;
       sessionDir: string;
     }
   | { kind: "handled"; result: TaskPreparationResult };
@@ -47,6 +54,22 @@ export interface TaskPreparationOptions {
    * any backend resource exists; an empty string injects nothing.
    */
   resultInjection?: string;
+}
+
+/**
+ * Whether the launch reopens a child session that already holds the first
+ * contract. The SDK backend always starts a fresh session, and a durable launch
+ * reopens a child only for a durable task (task-resume clears `resume` for one
+ * that failed before submission).
+ */
+export function reopensChildSession(options: {
+  resume: boolean;
+  selectedBackend: ExecutionBackendKind;
+  resumeBackend?: ExecutionBackendKind;
+}): boolean {
+  if (!options.resume) return false;
+  if (options.selectedBackend === "durable") return options.resumeBackend === "durable";
+  return options.selectedBackend !== "sdk";
 }
 
 export interface TaskMaterializationOptions {
@@ -115,14 +138,14 @@ export async function prepareTaskExecution({
 
   const descText = taskParams.description || "";
   const isBackground = taskParams.background ?? TASK_BACKGROUND_DEFAULT;
-  const promptContent = buildTaskPrompt({
-    description: descText,
+  const handoff = {
     prompt: taskParams.prompt,
     parentContext: taskParams.parent_context,
     proposedChanges: taskParams.proposed_changes,
-    cwd: taskCwd,
     ...(resultInjection ? { results: resultInjection } : {}),
-  });
+  };
+  const promptContent = buildTaskPrompt({ ...handoff, description: descText, cwd: taskCwd });
+  const followUpPrompt = buildTaskFollowUpPrompt(handoff);
 
   const sessionDir = join(artifactsDir, "sessions", id);
 
@@ -133,6 +156,7 @@ export async function prepareTaskExecution({
     descText,
     isBackground,
     promptContent,
+    followUpPrompt,
     sessionDir,
   };
 }

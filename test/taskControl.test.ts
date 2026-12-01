@@ -526,6 +526,7 @@ test("durable task IDs resume the existing durable child without requiring a JSO
     dir: join(piDir, "missing-artifacts"),
     cwd,
     backend: "durable",
+    conversationId: "7",
     startedAt: 100,
     completedAt: 200,
     status: "done",
@@ -559,6 +560,41 @@ test("durable task IDs resume the existing durable child without requiring a JSO
     assert.equal(resolution.persistedTaskCwd, cwd);
     assert.equal(resolution.resumeSessionRef, undefined);
   }
+});
+
+test("a durable task that failed before submission has no child to resume, so it relaunches with the full contract", () => {
+  const piDir = mkdtempSync(join(tmpdir(), "pi-task-resume-unsubmitted-"));
+  const taskId = "task-unsubmitted";
+  upsertTaskSessionHistory(piDir, {
+    id: taskId,
+    agentType: "explore",
+    description: "Failed before admission",
+    sessionName: `task-${taskId}`,
+    piDir,
+    dir: join(piDir, "missing-artifacts"),
+    backend: "durable",
+    startedAt: 100,
+    completedAt: 200,
+    status: "failed",
+    background: false,
+  });
+
+  const resolution = resolveTaskResume({
+    requestedTaskId: taskId,
+    taskParams: { agent_type: "explore", description: "Retry", prompt: "Try again.", task_id: taskId },
+    agentName: "explore",
+    piDir,
+    artifactsDir: join(piDir, "artifacts"),
+    extensionPiDir: piDir,
+    ctx: {} as never,
+    backgroundTasks: new Map(),
+    deliveryGuard: new DeliveryGuard(),
+    registryEntryStatus: () => "missing",
+  });
+
+  assert(resolution.kind === "continue");
+  assert.equal(resolution.resume, false);
+  assert.equal(resolution.backend, "durable");
 });
 
 test("resuming a durable task under a different agent is refused, not silently re-labelled", () => {

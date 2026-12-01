@@ -183,6 +183,19 @@ export function shouldRetrySdkWithNextModel(input: {
 }
 
 /**
+ * Appended to a successful result that finished on a fallback model. The
+ * parent judges the answer, and a fallback is often a weaker model. Each
+ * failure is flattened to one line so a provider error cannot pass for the
+ * child's `Status:` line.
+ */
+export function fallbackSuccessNotice(model: string, trail: readonly string[]): string {
+  const lines = trail
+    .map((entry, index) => `${index + 1}. ${entry.replace(/\s+/g, " ").trim()}`)
+    .join("\n");
+  return `[pi-task] Finished on fallback model ${model} after:\n${lines}`;
+}
+
+/**
  * Surface the original error after the chain is exhausted, with the attempt
  * trail appended so the provider's own words stay the primary message.
  */

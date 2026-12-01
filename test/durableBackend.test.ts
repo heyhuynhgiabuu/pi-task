@@ -797,6 +797,7 @@ test("durable children retry transient provider errors under the parent's retry 
     const result = await runDurableTask({ piDir, databasePath, models: () => models, taskId: "t-retry-enabled", task: "Say hello." });
     assert.equal(result.answer, "Recovered answer.");
     assert.equal(faux.state.callCount, 2);
+    assert.equal(result.fallback, undefined, "a same-model retry is not a fallback");
   } finally {
     setDurableRetrySettingsSource(() => ({}));
     rmSync(root, { recursive: true, force: true });
@@ -1962,6 +1963,44 @@ test("a resumed durable run without a measurement does not keep the previous run
       readTaskSessionHistory(piDir).find((entry) => entry.id === "t-stale-tps")?.tokensPerSecond,
       undefined,
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a foreground result that finished on a fallback model tells the parent which model answered", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-durable-fallback-notice-"));
+  const piDir = join(root, ".pi");
+  const runFallback = async (id: string, answer: string) => {
+    const result = await executeDurableTask({
+      id,
+      agent: { name: "general", description: "General task", body: "", source: "project", path: "test-agent.md" },
+      description: "fallback", sessionName: `task-${id}`, prompt: "Return.", cwd: root,
+      toolCallId: `call-${id}`, ctx: { modelRegistry: {} } as never, pi: {} as never,
+      piDir, artifactsDir: join(piDir, "artifacts"), isBackground: false,
+      backgroundTasks: new Map(), foregroundTasks: new Map(), deliveryGuard: new DeliveryGuard(),
+      taskWidget: { openTaskView() {}, closeTaskView() {}, registerAutoMirror() {}, noteTaskFinished() {}, setLiveTranscript() {} } as never,
+      clearTaskWidgetIfIdle: () => {}, ensureTaskWidget: () => {}, enqueueDelivery: (delivery) => delivery(),
+      runTask: async () => ({
+        conversationId: `${id}-child`,
+        answer,
+        usage: { models: {}, tools: {}, totals: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costTotal: 0 } },
+        fallback: { model: "faux/fallback", trail: ["faux/primary: Monthly usage limit reached"] },
+      }),
+    });
+    return result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
+  };
+  try {
+    const text = await runFallback("t-fallback-notice", "Status: success\nDone.");
+    assert.match(text, /^Status: success/m, "the child's status line still leads its report");
+    assert.match(
+      text,
+      /\[pi-task\] Finished on fallback model faux\/fallback after:\n1\. faux\/primary: Monthly usage limit reached/,
+    );
+
+    const empty = await runFallback("t-fallback-empty", "");
+    assert.match(empty, /completed without assistant text/, "a notice alone must not pass for an answer");
+    assert.doesNotMatch(empty, /Finished on fallback model/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -3630,7 +3669,7 @@ test("session_start makes a durable task retriable after a pre-admission crash w
     assert.equal(resolution.kind, "continue", "the task ID is eligible for a new durable submission");
     if (resolution.kind === "continue") {
       assert.equal(resolution.id, taskId);
-      assert.equal(resolution.resume, true);
+      assert.equal(resolution.resume, false, "no child holds the first contract, so it is sent in full");
       assert.equal(resolution.backend, "durable");
     }
   } finally {
@@ -3764,7 +3803,8 @@ test("session_start makes a durable task retriable when its child has no admitte
     assert.equal(resolution.kind, "continue", "the idle child can receive a new durable submission");
     if (resolution.kind === "continue") {
       assert.equal(resolution.id, taskId);
-      assert.equal(resolution.resume, true);
+      // History never recorded this child, so the full contract is resent: redundant, never missing.
+      assert.equal(resolution.resume, false);
       assert.equal(resolution.backend, "durable");
     }
   } finally {
@@ -3948,6 +3988,9 @@ test("durable failover reconfigures the same child conversation and resubmits", 
     });
     assert.equal(result.answer, "Fallback answer.");
     assert.deepEqual(calls, ["primary", "fallback"], "strict frontmatter order, one call per model");
+    assert.equal(result.fallback?.model, `${provider}/fallback`, "a success names the model that answered");
+    assert.equal(result.fallback?.trail.length, 1);
+    assert.match(result.fallback?.trail[0] ?? "", /primary: .*Monthly usage limit reached/);
 
     handle = await openDurableHarness(piDir, { databasePath });
     const conversation = await handle.harness.conversation(conversationId as never, handle.context);

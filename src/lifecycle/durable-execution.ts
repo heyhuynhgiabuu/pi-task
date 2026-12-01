@@ -30,6 +30,7 @@ import {
   resumeDurableTasks,
   runDurableTask,
 } from "../subagent/durable.js";
+import { fallbackSuccessNotice } from "../model-failover.js";
 import {
   acquireDurableStoreLock,
   durableOwnerLivenessOf,
@@ -1017,7 +1018,11 @@ export async function executeDurableTask({
           // Best-effort presentation data; the final status write follows.
         }
       }
-      return { output: result.answer, usage: result.usage };
+      // An empty answer stays empty so the caller reports the missing output.
+      const output = result.fallback && result.answer.trim()
+        ? `${result.answer}\n\n${fallbackSuccessNotice(result.fallback.model, result.fallback.trail)}`
+        : result.answer;
+      return { output, usage: result.usage };
     });
   // The ceiling covers the whole run, including model failover attempts. It
   // aborts through the runner's signal, which settles as a cancellation; the

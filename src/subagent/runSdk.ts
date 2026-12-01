@@ -11,6 +11,7 @@ import {
   assistantOutputProduced,
   errorMessageOf,
   failoverExhaustedError,
+  fallbackSuccessNotice,
   planModelChain,
   shouldRetrySdkWithNextModel,
 } from "../model-failover.js";
@@ -512,12 +513,15 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
 
       const state = { hadAssistantOutput: false, explicitModelChange: false };
       try {
-        return await runAttempt(
+        const result = await runAttempt(
           model,
           spec.thinking ?? options.thinkingLevel,
           deadline,
           state,
         );
+        if (trail.length === 0) return result;
+        const notice = fallbackSuccessNotice(`${model.provider}/${model.id}`, trail);
+        return { ...result, output: `${result.output}\n\n${notice}` };
       } catch (error) {
         if (error instanceof SdkSubagentInterruptedError) throw error;
         const failure = error instanceof Error ? error : new Error(errorMessageOf(error));

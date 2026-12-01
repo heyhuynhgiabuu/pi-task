@@ -77,6 +77,7 @@ import {
   executeComparisonTask,
   materializeTaskExecution,
   prepareTaskExecution,
+  reopensChildSession,
   durableConversationRejection,
   resolveConversationResume,
   resolveTaskResume,
@@ -1272,7 +1273,8 @@ export default function (pi: ExtensionAPI) {
         skillPaths,
         descText,
         isBackground,
-        promptContent,
+        promptContent: firstLaunchPrompt,
+        followUpPrompt,
         sessionDir,
       } = taskPreparation;
 
@@ -1290,8 +1292,8 @@ export default function (pi: ExtensionAPI) {
       // prepended to the task prompt itself.
       const claudePrompt = claudeRuntime
         ? agent.body
-          ? `${agent.body}\n\n---\n\n${promptContent}`
-          : promptContent
+          ? `${agent.body}\n\n---\n\n${firstLaunchPrompt}`
+          : firstLaunchPrompt
         : undefined;
 
       // ─── Build and run the sub-agent pi process ──────────────────────────
@@ -1315,6 +1317,9 @@ export default function (pi: ExtensionAPI) {
         herdrBackend,
       } = backendResolution;
       const selectedBackend = resumeBackend ?? backendResolution.selectedBackend;
+      const promptContent = reopensChildSession({ resume, selectedBackend, resumeBackend })
+        ? followUpPrompt
+        : firstLaunchPrompt;
       // Fast mode: agent frontmatter is the explicit setting and wins over the
       // session's `--fast` flag. Terminal children launched with `--no-extensions`
       // load pi-task's own provider bridge instead of the user's extensions, so the

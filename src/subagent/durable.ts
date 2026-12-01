@@ -1242,6 +1242,8 @@ export interface DurableRunResult {
   conversationId: string;
   answer: string;
   usage: DurableUsage;
+  /** Set when an earlier model in the chain failed and this one answered. */
+  fallback?: { model: string; trail: string[] };
 }
 
 /** Sum one `pi.usage` bucket into plain totals, inside the commit. */
@@ -1858,6 +1860,8 @@ export async function runDurableTask(input: {
   const baseRequestId = input.requestId ?? durableOwnerKey(input.taskId);
   let firstError: Error | undefined;
   const trail: string[] = [];
+  const fallbackOf = (attempt: DurableAttemptPlan) =>
+    trail.length > 0 ? { fallback: { model: attempt.label, trail: [...trail] } } : {};
   /**
    * Record a failed attempt. Returns (and lets the loop advance) only when
    * the failure is a clear model/provider error and another model remains;
@@ -2002,7 +2006,7 @@ export async function runDurableTask(input: {
         const answer = await settledAnswerText(handle, conversation, reservation.answer);
         const usage = parseDurableUsage(reservation.usageJson) ??
           await readConversationUsage(handle, childId);
-        return { conversationId: String(childId), answer, usage };
+        return { conversationId: String(childId), answer, usage, ...fallbackOf(attempt) };
       }
 
       const draft: import("@earendil-works/pi-durable").SubmissionDraft = continueOnly
@@ -2054,7 +2058,7 @@ export async function runDurableTask(input: {
         const answer = await settledAnswerText(handle, conversation, activated.answer);
         const usage = parseDurableUsage(activated.usageJson) ??
           await readConversationUsage(handle, childId);
-        return { conversationId: String(childId), answer, usage };
+        return { conversationId: String(childId), answer, usage, ...fallbackOf(attempt) };
       }
 
       const settledSubmission = await submission.wait(handle.context);
@@ -2101,7 +2105,7 @@ export async function runDurableTask(input: {
       const answer = await settledAnswerText(handle, conversation, settledRun.answer);
       const usage = parseDurableUsage(settledRun.usageJson) ??
         await readConversationUsage(handle, childId);
-      return { conversationId: String(childId), answer, usage };
+      return { conversationId: String(childId), answer, usage, ...fallbackOf(attempt) };
     }
     throw new Error("Durable task lifecycle did not reach a terminal outcome.");
   } catch (error) {

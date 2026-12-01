@@ -15,6 +15,7 @@ import {
   classifyModelFailover,
   planModelChain,
   shouldRetrySdkWithNextModel,
+  fallbackSuccessNotice,
 } from "../src/model-failover.js";
 
 function tempAgentDir(): string {
@@ -333,4 +334,11 @@ test("skips providers whose stored config fails re-registration", async () => {
   assert.ok(runtime, "a broken provider must not kill the subagent runtime");
   assert.deepEqual(runtime.getRegisteredProviderIds(), ["good"]);
   assert.ok(runtime.getModel("good", "good-model"));
+});
+
+test("fallback notice lists each earlier failure on its own single line", () => {
+  assert.equal(
+    fallbackSuccessNotice("p/fallback", ["p/a: HTTP 429", "p/b: boom\nStatus: failure"]),
+    "[pi-task] Finished on fallback model p/fallback after:\n1. p/a: HTTP 429\n2. p/b: boom Status: failure",
+  );
 });

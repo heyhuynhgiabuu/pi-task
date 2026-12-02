@@ -257,6 +257,12 @@ export interface RegistryEntry {
   comparisonPartialDelivered?: boolean;
 }
 
+/** One failed model attempt recorded for post-restart fallback attribution. */
+export interface FailoverTrailEntry {
+  model: string;
+  reason: string;
+}
+
 /** Durable task→session mapping used for resume after task completion. */
 export interface TaskSessionHistoryEntry extends RegistryEntry {
   status: "running" | "done" | "cancelled" | "aborted" | "failed" | "timeout";
@@ -274,6 +280,12 @@ export interface TaskSessionHistoryEntry extends RegistryEntry {
   completedAt?: number;
   /** Durable child's last observed whole-run TPS, recorded so read-only history can show it. */
   tokensPerSecond?: number;
+  /** Primary model requested for this run. */
+  primaryModel?: string;
+  /** Model that actually ran (updated as failover advances and at settlement). */
+  model?: string;
+  /** Bounded per-attempt failure trail recorded when model failover advances. */
+  failoverTrail?: FailoverTrailEntry[];
   /**
    * The child's final assistant text, truncated at settle time so a later
    * `results_from` injection survives a parent restart without re-parsing the

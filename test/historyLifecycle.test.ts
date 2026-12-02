@@ -280,6 +280,30 @@ test("round-trip corpus of v0.19.x real-shaped rows preserves exact JSON equalit
       status: "failed",
       background: true,
     },
+    // Step 5: durable row with primaryModel, model, and failoverTrail
+    {
+      id: "task-failover-persisted",
+      agentType: "general",
+      description: "failover persisted",
+      sessionName: "task-task-failover-persisted",
+      piDir: "/tmp/pi",
+      dir: "/tmp/pi/artifacts",
+      backend: "durable",
+      conversationId: "17",
+      primaryModel: "faux/primary",
+      model: "faux/fallback",
+      failoverTrail: [
+        { model: "faux/primary", reason: "Monthly usage limit reached" },
+      ],
+      startedAt: 100,
+      completedAt: 250,
+      status: "done",
+      reportedStatus: "success",
+      rawStatus: "success",
+      resultValid: true,
+      resultText: "Status: success\nDone.\n\n[pi-task] Finished on fallback model faux/fallback after:\n1. faux/primary: Monthly usage limit reached",
+      background: true,
+    },
   ];
 
   for (const row of corpus) {
@@ -797,6 +821,11 @@ test("every key in FLAT_HISTORY_FIELD_CODECS round-trips identically through dec
     comparisonDelivered: true,
     comparisonPartialDelivered: false,
     tokensPerSecond: 55.5,
+    primaryModel: "faux/primary",
+    model: "faux/fallback",
+    failoverTrail: [
+      { model: "faux/primary", reason: "HTTP 429 rate limit" },
+    ],
   };
 
   for (const key of Object.keys(FLAT_HISTORY_FIELD_CODECS) as FlatHistoryFieldKey[]) {
@@ -932,6 +961,88 @@ test("readTaskSessionHistory preserves un-normalized conversationId/sessionRef b
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("failoverTrail codec rejects invalid arrays and malformed elements without dropping silently", () => {
+  const invalidValues: unknown[] = [
+    "not-an-array",
+    123,
+    {},
+    [null],
+    ["string-entry"],
+    [{ model: "faux/primary" }],
+    [{ reason: "missing model" }],
+    [{ model: 42, reason: "bad model type" }],
+    [{ model: "faux/primary", reason: 500 }],
+    [{ model: "faux/primary", reason: "ok" }, { model: "faux/secondary", reason: null }],
+  ];
+  for (const bad of invalidValues) {
+    const decoded = decodeTaskRecord({
+      id: "t-bad-trail",
+      status: "running",
+      failoverTrail: bad,
+    });
+    assert.deepEqual(decoded, {
+      ok: false,
+      error: { reason: "invalid_field", field: "failoverTrail" },
+    });
+  }
+
+  const valid = decodeTaskRecord({
+    id: "t-valid-trail",
+    status: "running",
+    primaryModel: "faux/primary",
+    model: "faux/fallback",
+    failoverTrail: [{ model: "faux/primary", reason: "rate limit" }],
+  });
+  assert.equal(valid.ok, true);
+});
+
+test("named clearing resets failoverTrail while undefined preserves persisted trail and model", () => {
+  withTempPiDir((piDir) => {
+    const base: TaskSessionHistoryEntry = {
+      id: "t-trail-merge",
+      agentType: "general",
+      description: "trail merge",
+      sessionName: "task-t-trail-merge",
+      startedAt: 100,
+      piDir,
+      dir: join(piDir, "artifacts"),
+      backend: "durable",
+      primaryModel: "faux/primary",
+      model: "faux/fallback",
+      failoverTrail: [{ model: "faux/primary", reason: "429" }],
+      status: "running",
+      background: true,
+    };
+    upsertTaskSessionHistory(piDir, base);
+
+    // Passing undefined does not erase persisted failoverTrail/model/primaryModel.
+    upsertTaskSessionHistory(piDir, {
+      ...base,
+      primaryModel: undefined,
+      model: undefined,
+      failoverTrail: undefined,
+    });
+    const preserved = findTaskSessionHistory(piDir, "t-trail-merge");
+    assert.equal(preserved?.primaryModel, "faux/primary");
+    assert.equal(preserved?.model, "faux/fallback");
+    assert.deepEqual(preserved?.failoverTrail, [{ model: "faux/primary", reason: "429" }]);
+
+    // Named clearing resets failoverTrail on a resumed run.
+    upsertTaskSessionHistory(
+      piDir,
+      {
+        ...base,
+        model: "faux/primary",
+        failoverTrail: undefined,
+      },
+      { clear: ["failoverTrail"] },
+    );
+    const cleared = findTaskSessionHistory(piDir, "t-trail-merge");
+    assert.equal(cleared?.model, "faux/primary");
+    assert.equal(cleared?.failoverTrail, undefined);
+  });
 });
 
 test("undecodable history rows emit one bounded console.error per id without row contents", () => {

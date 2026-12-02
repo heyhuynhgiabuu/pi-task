@@ -22,6 +22,7 @@ import {
   type TaskStateName,
 } from "../helpers.js";
 import { createSyncHerdrControl } from "../subagent/herdr.js";
+import { fallbackSuccessNotice } from "../model-failover.js";
 import { truncateResultText } from "../result-passing.js";
 import { killAgentPaneStrict } from "../subagent/tmux.js";
 import { isStaleExtensionCtxError } from "../stale-ctx.js";
@@ -593,9 +594,17 @@ export function lostCompletionNotice(entry: FinishedTaskEntry): {
   display: true;
   details: Record<string, unknown>;
 } {
-  const summary =
+  const baseSummary =
     `Its completion notice was not saved to this session, possibly because Pi exited first. ` +
     `The task's outcome is recorded; the user can read it with /task status ${entry.id}.`;
+  const fallbackNotice =
+    entry.status === "done" && entry.failoverTrail && entry.failoverTrail.length > 0
+      ? fallbackSuccessNotice(
+          entry.model ?? entry.primaryModel ?? "fallback",
+          entry.failoverTrail,
+        )
+      : undefined;
+  const summary = fallbackNotice ? `${baseSummary}\n\n${fallbackNotice}` : baseSummary;
   return {
     customType: "task-complete",
     content:

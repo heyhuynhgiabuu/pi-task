@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Persisted failover trail and post-restart fallback notice:** durable and SDK tasks now record `primaryModel` at launch and update `model` and `failoverTrail` (`{ model, reason }[]`, flattened to one line and bounded to 500 characters) in `task-session-history.json` each time model failover advances (cleared on resumed runs and task-level retries). When a durable task settles after a Pi restart (`resumeDurableAfterRestart`) or a lost completion notice is replayed from history (`lostCompletionNotice`), the delivered result appends `[pi-task] Finished on fallback model <model> after:` using the persisted trail while keeping `Status:` first. Remaining limitations: durable tasks that already failed over before this upgrade or whose best-effort history write failed still recover without the notice; SDK subagents run in-process and cannot resume mid-run across a Pi restart (only settled SDK runs whose lost completion notice is replayed carry the trail); and persisted failure reasons are truncated at 500 characters.
+
 ## [0.19.1] - 2026-12-02
 
 ### Fixed

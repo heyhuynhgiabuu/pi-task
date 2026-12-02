@@ -4,13 +4,14 @@ import {
   upsertTaskSessionHistory,
   type UpsertTaskSessionHistoryOptions,
 } from "../conversation.js";
-import { decodeTaskRecord } from "../domain/lifecycle.js";
+import { decodeTaskRecord, type HistoryClearableField } from "../domain/lifecycle.js";
 import { assessTaskResult, parseResultXml, taskStateLine } from "../helpers.js";
 import { truncateResultText } from "../result-passing.js";
 import { TASK_BACKGROUND_RECEIPT_GUIDANCE } from "../constants.js";
 import { isProcessAliveOrUnknown } from "../process.js";
 import type {
   CompletionDeliveryOutcome,
+  FailoverTrailEntry,
   TaskSessionHistoryEntry,
 } from "../types.js";
 
@@ -18,6 +19,8 @@ export interface SdkBackgroundResult {
   output: string;
   sessionId?: string;
   sessionPath?: string | null;
+  model?: string;
+  failoverTrail?: FailoverTrailEntry[];
 }
 
 export interface SdkBackgroundTaskInput<
@@ -38,6 +41,8 @@ export interface SdkBackgroundTaskInput<
   durableRequestId?: string;
   /** Durable store holding the child, recorded from the first history write. */
   durableStore?: string;
+  primaryModel?: string;
+  model?: string;
   comparisonGroupId?: string;
   comparisonModel?: string;
   comparisonDescription?: string;
@@ -70,13 +75,20 @@ type HistoryExtras = Partial<
     | "resultValid"
     | "completedAt"
     | "tokensPerSecond"
+    | "primaryModel"
+    | "model"
+    | "failoverTrail"
     | "resultText"
   >
 >;
 
-function reportDurableRecordFailure(error: unknown, phase: string): void {
+export function reportDurableRecordFailure(
+  error: unknown,
+  phase: string,
+  label = "SDK background",
+): void {
   if (error instanceof DurableStateError) {
-    console.error(`[pi-task] SDK background ${phase} durable record failed: ${error.message}`);
+    console.error(`[pi-task] ${label} ${phase} durable record failed: ${error.message}`);
   }
 }
 
@@ -135,8 +147,18 @@ export function startSdkBackgroundTask<TResult extends SdkBackgroundResult>(
   };
 
   try {
-    // A new run must not inherit a previous run's recorded TPS.
-    record("running", undefined, { clear: ["tokensPerSecond"] });
+    // A new run must not inherit a previous run's recorded TPS or failover trail.
+    const launchClear: HistoryClearableField[] = ["tokensPerSecond", "failoverTrail"];
+    if (input.primaryModel === undefined) launchClear.push("primaryModel");
+    if (input.model === undefined) launchClear.push("model");
+    record(
+      "running",
+      {
+        ...(input.primaryModel !== undefined ? { primaryModel: input.primaryModel } : {}),
+        ...(input.model !== undefined ? { model: input.model } : {}),
+      },
+      { clear: launchClear },
+    );
   } catch (error) {
     reportDurableRecordFailure(error, "launch");
     // A durable-write failure at launch must not prevent the task from
@@ -156,19 +178,26 @@ export function startSdkBackgroundTask<TResult extends SdkBackgroundResult>(
       settledStatus = "done";
       const assessment = assessTaskResult(parseResultXml(result.output));
       try {
-        record(settledStatus, {
-          sessionRef: result.sessionPath ?? undefined,
-          reportedStatus: assessment.reportedStatus,
-          rawStatus: assessment.rawStatus,
-          resultValid: assessment.valid,
-          completedAt: now(),
-          // A durable run lives in SQLite and an SDK run in its own session
-          // file, so the answer is recorded now: it cannot be re-derived from
-          // a pi session JSONL later.
-          ...(result.output.trim()
-            ? { resultText: truncateResultText(result.output.trim()) }
-            : {}),
-        });
+        const hasTrail = result.failoverTrail !== undefined && result.failoverTrail.length > 0;
+        record(
+          settledStatus,
+          {
+            sessionRef: result.sessionPath ?? undefined,
+            ...(result.model !== undefined ? { model: result.model } : {}),
+            ...(hasTrail ? { failoverTrail: result.failoverTrail } : {}),
+            reportedStatus: assessment.reportedStatus,
+            rawStatus: assessment.rawStatus,
+            resultValid: assessment.valid,
+            completedAt: now(),
+            // A durable run lives in SQLite and an SDK run in its own session
+            // file, so the answer is recorded now: it cannot be re-derived from
+            // a pi session JSONL later.
+            ...(result.output.trim()
+              ? { resultText: truncateResultText(result.output.trim()) }
+              : {}),
+          },
+          hasTrail ? undefined : { clear: ["failoverTrail"] },
+        );
       } catch (error) {
         reportDurableRecordFailure(error, "completion");
         // See the step-guard note above.

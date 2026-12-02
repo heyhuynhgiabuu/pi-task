@@ -24,7 +24,9 @@ import { createTaskFastModeModelMatcher } from "../fast-mode.js";
 import {
   classifyModelFailover,
   failoverExhaustedError,
+  formatFailoverReason,
   planModelChain,
+  type FailoverTrailEntry,
 } from "../model-failover.js";
 import type { AgentModelSpec } from "../helpers.js";
 import { parseToolList, resolveAgentToolAllowlist } from "../agent-tools.js";
@@ -1244,8 +1246,14 @@ export interface DurableRunResult {
   conversationId: string;
   answer: string;
   usage: DurableUsage;
+  /** Resolved primary model for this run. */
+  primaryModel?: string;
+  /** Resolved model that actually answered. */
+  model?: string;
   /** Set when an earlier model in the chain failed and this one answered. */
   fallback?: { model: string; trail: string[] };
+  /** Structured trail corresponding to `fallback.trail`, bounded for persistence. */
+  failoverTrail?: FailoverTrailEntry[];
 }
 
 /** Sum one `pi.usage` bucket into plain totals, inside the commit. */
@@ -1780,6 +1788,12 @@ export async function runDurableTask(input: {
   modelSpecs?: AgentModelSpec[];
   /** Called with each attempt's request id before it is submitted (recovery identity). */
   onRequestId?: (requestId: string) => void;
+  /** Called each time model failover advances to the next model in the chain. */
+  onFailover?: (info: {
+    primaryModel: string;
+    model: string;
+    trail: FailoverTrailEntry[];
+  }) => void;
   /**
    * Submit `{ type: "continue" }` instead of the task as an input: a retry of a
    * run that died owing an answer continues the child's context rather than
@@ -1862,8 +1876,25 @@ export async function runDurableTask(input: {
   const baseRequestId = input.requestId ?? durableOwnerKey(input.taskId);
   let firstError: Error | undefined;
   const trail: string[] = [];
+  const trailEntries: FailoverTrailEntry[] = [];
+  const primaryModelLabel = attempts[0]?.label;
   const fallbackOf = (attempt: DurableAttemptPlan) =>
     trail.length > 0 ? { fallback: { model: attempt.label, trail: [...trail] } } : {};
+  const resultOf = (
+    attempt: DurableAttemptPlan,
+    answer: string,
+    usage: DurableUsage,
+  ): DurableRunResult => ({
+    conversationId: String(childId),
+    answer,
+    usage,
+    ...(primaryModelLabel !== undefined ? { primaryModel: primaryModelLabel } : {}),
+    model: attempt.label,
+    ...fallbackOf(attempt),
+    ...(trailEntries.length > 0
+      ? { failoverTrail: trailEntries.map((entry) => ({ ...entry })) }
+      : {}),
+  });
   /**
    * Record a failed attempt. Returns (and lets the loop advance) only when
    * the failure is a clear model/provider error and another model remains;
@@ -1875,10 +1906,26 @@ export async function runDurableTask(input: {
     failure: Error,
     canFallback: boolean,
     hasNext: boolean,
+    nextAttempt: DurableAttemptPlan | undefined,
   ): void => {
     firstError ??= failure;
     trail.push(`${attempt.label}: ${failure.message}`);
-    if (canFallback && hasNext) return;
+    trailEntries.push({
+      model: attempt.label,
+      reason: formatFailoverReason(failure.message),
+    });
+    if (canFallback && hasNext) {
+      try {
+        input.onFailover?.({
+          primaryModel: primaryModelLabel ?? attempt.label,
+          model: nextAttempt?.label ?? attempt.label,
+          trail: trailEntries.map((entry) => ({ ...entry })),
+        });
+      } catch {
+        // Failover persistence is best-effort and must not fail the run.
+      }
+      return;
+    }
     if (trail.length > 1 && firstError) throw failoverExhaustedError(firstError, trail);
     throw failure;
   };
@@ -1936,7 +1983,13 @@ export async function runDurableTask(input: {
             ? `Model "${attempt.label}" is not available in the model registry`
             : "No model available for durable subagent execution",
         );
-        failAttempt(attempt, failure, true, index + 1 < attempts.length);
+        failAttempt(
+          attempt,
+          failure,
+          true,
+          index + 1 < attempts.length,
+          attempts[index + 1],
+        );
         continue;
       }
       // A retried attempt whose failed run owed an answer continues the child's
@@ -2002,13 +2055,14 @@ export async function runDurableTask(input: {
             failure,
             await classifyFailure(attempt, reservation, false),
             index + 1 < attempts.length,
+            attempts[index + 1],
           );
           continue;
         }
         const answer = await settledAnswerText(handle, conversation, reservation.answer);
         const usage = parseDurableUsage(reservation.usageJson) ??
           await readConversationUsage(handle, childId);
-        return { conversationId: String(childId), answer, usage, ...fallbackOf(attempt) };
+        return resultOf(attempt, answer, usage);
       }
 
       const draft: import("@earendil-works/pi-durable").SubmissionDraft = continueOnly
@@ -2054,13 +2108,14 @@ export async function runDurableTask(input: {
             failure,
             await classifyFailure(attempt, activated, false),
             index + 1 < attempts.length,
+            attempts[index + 1],
           );
           continue;
         }
         const answer = await settledAnswerText(handle, conversation, activated.answer);
         const usage = parseDurableUsage(activated.usageJson) ??
           await readConversationUsage(handle, childId);
-        return { conversationId: String(childId), answer, usage, ...fallbackOf(attempt) };
+        return resultOf(attempt, answer, usage);
       }
 
       const settledSubmission = await submission.wait(handle.context);
@@ -2098,6 +2153,7 @@ export async function runDurableTask(input: {
           failure,
           await classifyFailure(attempt, settledRun, true),
           index + 1 < attempts.length,
+          attempts[index + 1],
         );
         continue;
       }
@@ -2107,7 +2163,7 @@ export async function runDurableTask(input: {
       const answer = await settledAnswerText(handle, conversation, settledRun.answer);
       const usage = parseDurableUsage(settledRun.usageJson) ??
         await readConversationUsage(handle, childId);
-      return { conversationId: String(childId), answer, usage, ...fallbackOf(attempt) };
+      return resultOf(attempt, answer, usage);
     }
     throw new Error("Durable task lifecycle did not reach a terminal outcome.");
   } catch (error) {

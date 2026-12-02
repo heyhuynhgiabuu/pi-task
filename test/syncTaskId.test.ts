@@ -407,3 +407,137 @@ test("SDK foreground clears its row when the durable write fails before the run"
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("SDK background and foreground persist primaryModel, model, and failoverTrail via onFailover and clear stale trail on resume", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-sdk-failover-persist-"));
+  try {
+    const piDir = join(root, ".pi");
+    const artifactsDir = join(piDir, "artifacts", "tasks");
+    mkdirSync(artifactsDir, { recursive: true });
+    const bgId = "sdk-failover-bg";
+    const bgOptions = sdkTaskOptions(root, piDir, artifactsDir, bgId);
+    const bgSent: Array<{ content?: string; details?: Record<string, unknown> }> = [];
+    let midRunHistory: ReturnType<typeof readTaskSessionHistory>[number] | undefined;
+
+    await executeSdkTask({
+      ...bgOptions,
+      agent: {
+        ...bgOptions.agent,
+        model: "p/primary",
+        modelSpecs: [{ model: "p/primary" }, { model: "p/fallback" }],
+      },
+      isBackground: true,
+      foregroundTask: undefined,
+      pi: {
+        sendMessage: (msg: { content?: string; details?: Record<string, unknown> }) => {
+          bgSent.push(msg);
+        },
+        getFlag: () => undefined,
+      } as never,
+      enqueueDelivery: (delivery: () => void) => delivery(),
+      runSubagent: async (opts) => {
+        const atLaunch = readTaskSessionHistory(piDir).find((entry) => entry.id === bgId);
+        assert.equal(atLaunch?.primaryModel, "p/primary");
+        assert.equal(atLaunch?.model, "p/primary");
+        assert.equal(atLaunch?.failoverTrail, undefined);
+
+        opts.onFailover?.({
+          primaryModel: "p/primary",
+          model: "p/fallback",
+          trail: [{ model: "p/primary", reason: "HTTP 429" }],
+        });
+        midRunHistory = readTaskSessionHistory(piDir).find((entry) => entry.id === bgId);
+        return {
+          output:
+            "Status: success\nSDK fallback result.\n\n[pi-task] Finished on fallback model p/fallback after:\n1. p/primary: HTTP 429",
+          primaryModel: "p/primary",
+          model: "p/fallback",
+          failoverTrail: [{ model: "p/primary", reason: "HTTP 429" }],
+        };
+      },
+    } as never);
+
+    for (let waited = 0; waited < 2_000 && bgSent.length === 0; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(midRunHistory?.status, "running");
+    assert.equal(midRunHistory?.primaryModel, "p/primary");
+    assert.equal(midRunHistory?.model, "p/fallback");
+    assert.deepEqual(midRunHistory?.failoverTrail, [{ model: "p/primary", reason: "HTTP 429" }]);
+
+    const bgDone = readTaskSessionHistory(piDir).find((entry) => entry.id === bgId);
+    assert.equal(bgDone?.status, "done");
+    assert.equal(bgDone?.primaryModel, "p/primary");
+    assert.equal(bgDone?.model, "p/fallback");
+    assert.deepEqual(bgDone?.failoverTrail, [{ model: "p/primary", reason: "HTTP 429" }]);
+
+    // Resuming the same task id when primary succeeds clears the stale failoverTrail.
+    const fgOptions = sdkTaskOptions(root, piDir, artifactsDir, bgId);
+    await executeSdkTask({
+      ...fgOptions,
+      agent: {
+        ...fgOptions.agent,
+        model: "p/primary",
+        modelSpecs: [{ model: "p/primary" }, { model: "p/fallback" }],
+      },
+      isBackground: false,
+      runSubagent: async () => ({
+        output: "Status: success\nPrimary succeeded on resume.",
+        primaryModel: "p/primary",
+        model: "p/primary",
+      }),
+    } as never);
+    const resumedDone = readTaskSessionHistory(piDir).find((entry) => entry.id === bgId);
+    assert.equal(resumedDone?.status, "done");
+    assert.equal(resumedDone?.primaryModel, "p/primary");
+    assert.equal(resumedDone?.model, "p/primary");
+    assert.equal(resumedDone?.failoverTrail, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SDK failover history write failure is best-effort and does not fail the task", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-sdk-failover-best-effort-"));
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const piDir = join(root, ".pi");
+    const artifactsDir = join(piDir, "artifacts", "tasks");
+    mkdirSync(artifactsDir, { recursive: true });
+    const id = "sdk-failover-corrupt";
+    const options = sdkTaskOptions(root, piDir, artifactsDir, id);
+
+    const result = await executeSdkTask({
+      ...options,
+      agent: {
+        ...options.agent,
+        model: "p/primary",
+        modelSpecs: [{ model: "p/primary" }, { model: "p/fallback" }],
+      },
+      isBackground: false,
+      runSubagent: async (opts) => {
+        // Make the history file corrupt mid-run so the failover write throws DurableStateError.
+        writeFileSync(join(piDir, "task-session-history.json"), "{corrupt", "utf8");
+        opts.onFailover?.({
+          primaryModel: "p/primary",
+          model: "p/fallback",
+          trail: [{ model: "p/primary", reason: "HTTP 429" }],
+        });
+        // Restore valid history before completion write.
+        writeFileSync(join(piDir, "task-session-history.json"), "[]", "utf8");
+        return {
+          output:
+            "Status: success\nSurvived history error.\n\n[pi-task] Finished on fallback model p/fallback after:\n1. p/primary: HTTP 429",
+          primaryModel: "p/primary",
+          model: "p/fallback",
+          failoverTrail: [{ model: "p/primary", reason: "HTTP 429" }],
+        };
+      },
+    } as never);
+    assert.match(resultContent(result), /Survived history error/);
+  } finally {
+    console.error = originalError;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

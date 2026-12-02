@@ -21,6 +21,7 @@ import type {
   BackgroundTask,
   ChildBuiltinCommandResult,
   CompletionDeliveryOutcome,
+  FailoverTrailEntry,
 } from "../types.js";
 import { sessionViewOf } from "../panel/delivery.js";
 import type { DeliveryGuard } from "../panel/delivery.js";
@@ -34,6 +35,7 @@ import {
 import { subscribeSdkChildMetadata } from "../subagent/sdk-metadata.js";
 import {
   formatSdkBackgroundReceipt,
+  reportDurableRecordFailure,
   startSdkBackgroundTask,
 } from "../subagent/sdkBackground.js";
 import { ignoreStaleExtensionCtx } from "../stale-ctx.js";
@@ -78,6 +80,8 @@ export interface SdkTaskExecutionOptions {
     delivery: () => CompletionDeliveryOutcome | void,
     deliveryId: string,
   ) => void;
+  /** Runner injection for lifecycle tests; production uses runSdkSubagent. */
+  runSubagent?: typeof runSdkSubagent;
 }
 
 /**
@@ -126,14 +130,28 @@ export async function executeSdkTask({
   ensureTaskWidget,
   clearTaskWidgetIfIdle,
   enqueueDelivery,
+  runSubagent,
 }: SdkTaskExecutionOptions) {
   let sdkSessionId: string | undefined;
   let sdkSessionPath: string | undefined;
   let sdkCommandsOpen = true;
   const pendingSdkCommands = new Set<Promise<ChildBuiltinCommandResult>>();
-  const runSdkFallback = async (task?: BackgroundTask) => {
+  const owner = durableParentOf(sessionViewOf(ctx));
+  const requestedPrimaryModel =
+    agent.modelSpecs?.[0]?.model ??
+    agent.model ??
+    (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+  const runSdkFallback = async (
+    task: BackgroundTask | undefined,
+    onFailover: (info: {
+      primaryModel: string;
+      model: string;
+      trail: FailoverTrailEntry[];
+    }) => void,
+  ) => {
     try {
-      return await runSdkSubagent({
+      return await (runSubagent ?? runSdkSubagent)({
+        onFailover,
         onSession: (session) => {
           const sessionId =
             typeof session?.sessionId === "string"
@@ -243,7 +261,7 @@ export async function executeSdkTask({
       toolUses: 0,
       turns: 0,
       conversationId,
-      ...durableParentOf(sessionViewOf(ctx)),
+      ...owner,
       recentCalls: [],
     };
     backgroundTasks.set(id, backgroundTask);
@@ -261,11 +279,39 @@ export async function executeSdkTask({
       cwd,
       conversationId,
       backend: "sdk",
-      ...durableParentOf(sessionViewOf(ctx)),
+      ...(requestedPrimaryModel !== undefined
+        ? { primaryModel: requestedPrimaryModel, model: requestedPrimaryModel }
+        : {}),
+      ...owner,
       // Pass the task so onSession captures sessionPath + sdkSteer on it;
       // with `undefined` the background task never gets a steering callback
       // and steering fails with "SDK steering is unavailable".
-      run: async () => runSdkFallback(backgroundTask),
+      run: async () =>
+        runSdkFallback(backgroundTask, (event) => {
+          try {
+            upsertTaskSessionHistory(piDir, {
+              id,
+              agentType: agent.name,
+              description,
+              sessionName,
+              startedAt: backgroundTask.startedAt,
+              piDir,
+              dir: artifactsDir,
+              cwd,
+              ...(conversationId !== undefined ? { conversationId } : {}),
+              backend: "sdk",
+              ...owner,
+              ownerPid: process.pid,
+              status: "running",
+              background: true,
+              primaryModel: requestedPrimaryModel ?? event.primaryModel,
+              model: event.model,
+              failoverTrail: event.trail,
+            });
+          } catch (error) {
+            reportDurableRecordFailure(error, "failover", "SDK background");
+          }
+        }),
       deliver: (delivery) =>
         enqueueDelivery(delivery, completionDeliveryId(id, backgroundTask.startedAt)),
       onComplete: (result) => {
@@ -387,7 +433,7 @@ export async function executeSdkTask({
     conversationId,
     background: false,
     backend: "sdk" as const,
-    ...durableParentOf(sessionViewOf(ctx)),
+    ...owner,
     ownerPid: process.pid,
   };
   const clearForegroundRow = () => {
@@ -395,7 +441,24 @@ export async function executeSdkTask({
     clearTaskWidgetIfIdle();
   };
   try {
-    upsertTaskSessionHistory(piDir, { ...historyBase, status: "running" });
+    upsertTaskSessionHistory(
+      piDir,
+      {
+        ...historyBase,
+        status: "running",
+        ...(requestedPrimaryModel !== undefined
+          ? { primaryModel: requestedPrimaryModel, model: requestedPrimaryModel }
+          : {}),
+      },
+      {
+        clear: [
+          "failoverTrail",
+          ...(requestedPrimaryModel === undefined
+            ? (["primaryModel", "model"] as const)
+            : []),
+        ],
+      },
+    );
   } catch (error) {
     // The run's cleanup lives in the finally below, which this throw would
     // skip: a stranded foreground row keeps the widget alive indefinitely.
@@ -406,8 +469,28 @@ export async function executeSdkTask({
   let output: string;
   let sessionId: string | undefined;
   let sessionPath: string | undefined;
+  let actualModel: string | undefined;
+  let failoverTrail: FailoverTrailEntry[] | undefined;
   try {
-    ({ output, sessionId, sessionPath } = await runSdkFallback(foregroundTask));
+    ({
+      output,
+      sessionId,
+      sessionPath,
+      model: actualModel,
+      failoverTrail,
+    } = await runSdkFallback(foregroundTask, (event) => {
+      try {
+        upsertTaskSessionHistory(piDir, {
+          ...historyBase,
+          status: "running",
+          primaryModel: requestedPrimaryModel ?? event.primaryModel,
+          model: event.model,
+          failoverTrail: event.trail,
+        });
+      } catch (error) {
+        reportDurableRecordFailure(error, "failover", "SDK foreground");
+      }
+    }));
   } catch (error) {
     const phase = sdkFailurePhase(error);
     const message = error instanceof Error ? error.message : String(error);
@@ -455,15 +538,22 @@ export async function executeSdkTask({
     background: false,
     task: { id, resumable: false },
   });
-  upsertTaskSessionHistory(piDir, {
-    ...historyBase,
-    ...(sessionPath !== undefined ? { sessionRef: sessionPath } : {}),
-    status: "done",
-    reportedStatus: assessment.reportedStatus,
-    rawStatus: assessment.rawStatus,
-    resultValid: assessment.valid,
-    completedAt: Date.now(),
-  });
+  const hasTrail = failoverTrail !== undefined && failoverTrail.length > 0;
+  upsertTaskSessionHistory(
+    piDir,
+    {
+      ...historyBase,
+      ...(sessionPath !== undefined ? { sessionRef: sessionPath } : {}),
+      ...(actualModel !== undefined ? { model: actualModel } : {}),
+      ...(hasTrail ? { failoverTrail } : {}),
+      status: "done",
+      reportedStatus: assessment.reportedStatus,
+      rawStatus: assessment.rawStatus,
+      resultValid: assessment.valid,
+      completedAt: Date.now(),
+    },
+    hasTrail ? undefined : { clear: ["failoverTrail"] },
+  );
   return {
     content: envelope.content,
     details: {

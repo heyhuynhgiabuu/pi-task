@@ -141,3 +141,40 @@ test("the replay never delivers into a conversation the delivery guard withholds
     queue.dispose();
   }
 });
+
+test("replayed lost notice appends fallback model notice for settled done runs with failoverTrail", () => {
+  const doneNotice = lostCompletionNotice(entry({
+    status: "done",
+    backend: "sdk",
+    primaryModel: "faux/primary",
+    model: "faux/fallback",
+    failoverTrail: [{ model: "faux/primary", reason: "HTTP 429" }],
+  }));
+  assert.match(
+    doneNotice.content,
+    /Background task t-1 \(scout\) done\./,
+    "ordinary status summary leads the replayed notice",
+  );
+  assert.match(
+    doneNotice.content,
+    /\[pi-task\] Finished on fallback model faux\/fallback after:\n1\. faux\/primary: HTTP 429$/,
+    "fallback notice is appended from persisted history",
+  );
+  assert.match(
+    String(doneNotice.details.summary),
+    /\[pi-task\] Finished on fallback model faux\/fallback after:/,
+  );
+
+  const failedNotice = lostCompletionNotice(entry({
+    status: "failed",
+    backend: "sdk",
+    primaryModel: "faux/primary",
+    model: "faux/fallback",
+    failoverTrail: [{ model: "faux/primary", reason: "HTTP 429" }],
+  }));
+  assert.doesNotMatch(
+    failedNotice.content,
+    /Finished on fallback model/,
+    "failed runs do not claim Finished on fallback model",
+  );
+});

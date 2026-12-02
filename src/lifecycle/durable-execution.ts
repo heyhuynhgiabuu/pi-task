@@ -76,7 +76,7 @@ import { DurableTranscript, type DurableChildAgent } from "../panel/durable-tran
 import { isProcessAliveOrUnknown } from "../process.js";
 import type { TranscriptItem } from "../panel/transcript.js";
 import type { ChildUsageMetadata } from "../panel/child-metadata.js";
-import { startSdkBackgroundTask } from "../subagent/sdkBackground.js";
+import { startSdkBackgroundTask, reportDurableRecordFailure } from "../subagent/sdkBackground.js";
 import { ignoreStaleExtensionCtx } from "../stale-ctx.js";
 import { completionDeliveryId, sendCompletionNotice } from "./completion.js";
 
@@ -470,12 +470,20 @@ export async function resumeDurableAfterRestart(deps: {
     onRecovered: (taskId, output, usage) => {
       const history = owned(taskId);
       if (history === "other-session" || (history && history.status !== "running")) return;
-      const parsed = parseResultXml(output);
+      const modelUsed =
+        history?.model ?? Object.keys(usage?.models ?? {}).at(-1) ?? history?.primaryModel;
+      const fallbackNotice =
+        history?.failoverTrail && history.failoverTrail.length > 0 && output.trim()
+          ? fallbackSuccessNotice(modelUsed ?? "fallback", history.failoverTrail)
+          : undefined;
+      const deliveredOutput = fallbackNotice ? `${output}\n\n${fallbackNotice}` : output;
+      const parsed = parseResultXml(deliveredOutput);
       const assessment = assessTaskResult(parsed);
       if (history) {
         try {
           upsertTaskSessionHistory(piDir, {
             ...history,
+            ...(modelUsed !== undefined ? { model: modelUsed } : {}),
             status: "done",
             reportedStatus: assessment.reportedStatus,
             rawStatus: assessment.rawStatus,
@@ -483,13 +491,19 @@ export async function resumeDurableAfterRestart(deps: {
             completedAt: Date.now(),
             // A recovered run's answer comes from SQLite; record it here so a
             // later `results_from` does not need the store.
-            ...(output.trim() ? { resultText: truncateResultText(output.trim()) } : {}),
+            ...(deliveredOutput.trim()
+              ? { resultText: truncateResultText(deliveredOutput.trim()) }
+              : {}),
           });
         } catch {
           // History is best-effort; delivery below still runs.
         }
       }
-      const summary = taskResultContentText(parsed, assessment) || output.trim();
+      const baseSummary = taskResultContentText(parsed, assessment) || deliveredOutput.trim();
+      const summary =
+        fallbackNotice && baseSummary && !baseSummary.includes(fallbackNotice)
+          ? `${baseSummary}\n\n${fallbackNotice}`
+          : baseSummary;
       notify(
         completionDeliveryId(taskId, history?.startedAt ?? Date.now()),
         `${taskStateLine(taskId, "done")}\nBackground task ${taskId} (durable) resumed after restart and finished.\n\n${summary}`,
@@ -503,7 +517,7 @@ export async function resumeDurableAfterRestart(deps: {
           reported_status: assessment.reportedStatus,
           raw_status: assessment.rawStatus,
           result_valid: assessment.valid,
-          result: output,
+          result: deliveredOutput,
           summary: parsed.summary,
           findings: parsed.findings,
           evidence: parsed.evidence,
@@ -515,7 +529,7 @@ export async function resumeDurableAfterRestart(deps: {
           task_id: taskId,
           resumed: true,
           structured_result: structuredResultPayload(assessment),
-          full_output: parsed.raw.trim() || output.trim(),
+          full_output: parsed.raw.trim() || deliveredOutput.trim(),
           ...recoveredRetryDetails(history),
         },
       );
@@ -818,6 +832,10 @@ export async function executeDurableTask({
   const sessionModel = ctx.model
     ? { provider: ctx.model.provider, modelId: ctx.model.id }
     : undefined;
+  const requestedPrimaryModel =
+    agent.modelSpecs?.[0]?.model ??
+    model ??
+    (sessionModel ? `${sessionModel.provider}/${sessionModel.modelId}` : undefined);
   const requestId = durableRequestId(id, toolCallId);
   /** Submission identity of the attempt in flight; a retry replaces it. */
   let attemptRequestId = requestId;
@@ -920,7 +938,30 @@ export async function executeDurableTask({
    */
   const beginAttempt = (rebind: boolean) => {
     // A retry needs a controller of its own: the failed attempt's is aborted.
-    if (rebind) runnerAbortController = new AbortController();
+    if (rebind) {
+      runnerAbortController = new AbortController();
+      // A task-level retry starts from the primary model again, so clear any
+      // failover trail recorded during the previous attempt.
+      try {
+        upsertTaskSessionHistory(
+          piDir,
+          {
+            ...historyBase,
+            status: "running",
+            durableRequestId: historyRequestId,
+            ...(requestedPrimaryModel !== undefined ? { model: requestedPrimaryModel } : {}),
+          },
+          {
+            clear: [
+              "failoverTrail",
+              ...(requestedPrimaryModel === undefined ? (["model"] as const) : []),
+            ],
+          },
+        );
+      } catch (error) {
+        reportDurableRecordFailure(error, "retry-reset", "Durable");
+      }
+    }
     progressFailureShown = false;
     // Re-bound in one place so a live `/task` cancel always reaches the
     // attempt that is actually running.
@@ -998,6 +1039,20 @@ export async function executeDurableTask({
       readonly: agent.readonly,
       onTerminalUsage: (usage) => { terminalUsage = usage; },
       onRequestId: noteAttemptRequestId,
+      onFailover: (event) => {
+        try {
+          upsertTaskSessionHistory(piDir, {
+            ...historyBase,
+            status: "running",
+            durableRequestId: historyRequestId,
+            primaryModel: requestedPrimaryModel ?? event.primaryModel,
+            model: event.model,
+            failoverTrail: event.trail,
+          });
+        } catch (error) {
+          reportDurableRecordFailure(error, "failover", "Durable");
+        }
+      },
       modelRegistry: ctx.modelRegistry,
       signal: runnerAbortController.signal,
       onView: (view) => {
@@ -1039,7 +1094,12 @@ export async function executeDurableTask({
       const output = result.fallback && result.answer.trim()
         ? `${result.answer}\n\n${fallbackSuccessNotice(result.fallback.model, result.fallback.trail)}`
         : result.answer;
-      return { output, usage: result.usage };
+      return {
+        output,
+        usage: result.usage,
+        model: result.model ?? result.fallback?.model ?? requestedPrimaryModel,
+        failoverTrail: result.failoverTrail,
+      };
     });
   // The ceiling covers the whole run, including model failover attempts. It
   // aborts through the runner's signal, which settles as a cancellation; the
@@ -1135,6 +1195,9 @@ export async function executeDurableTask({
       backend: "durable",
       durableRequestId: requestId,
       ...(durableStore !== undefined ? { durableStore } : {}),
+      ...(requestedPrimaryModel !== undefined
+        ? { primaryModel: requestedPrimaryModel, model: requestedPrimaryModel }
+        : {}),
       cwd,
       conversationId,
       ...owner,
@@ -1234,8 +1297,22 @@ export async function executeDurableTask({
   // A new run must not inherit the previous run's TPS if it is never measured.
   upsertTaskSessionHistory(
     piDir,
-    { ...historyBase, status: "running" },
-    { clear: ["tokensPerSecond"] },
+    {
+      ...historyBase,
+      status: "running",
+      ...(requestedPrimaryModel !== undefined
+        ? { primaryModel: requestedPrimaryModel, model: requestedPrimaryModel }
+        : {}),
+    },
+    {
+      clear: [
+        "tokensPerSecond",
+        "failoverTrail",
+        ...(requestedPrimaryModel === undefined
+          ? (["primaryModel", "model"] as const)
+          : []),
+      ],
+    },
   );
   const foregroundTask: BackgroundTask = {
     dir: artifactsDir,
@@ -1265,7 +1342,7 @@ export async function executeDurableTask({
       if (signal.aborted) forwardForegroundAbort();
       else signal.addEventListener("abort", forwardForegroundAbort, { once: true });
     }
-    const { output, usage } = await run();
+    const { output, usage, model: actualModel, failoverTrail } = await run();
     const finalOutput = output || "Durable subagent completed without assistant text.";
     const parsed = parseResultXml(finalOutput);
     const assessment = assessTaskResult(parsed);
@@ -1277,18 +1354,25 @@ export async function executeDurableTask({
       background: false,
       task: { id, resumable: true },
     });
-    upsertTaskSessionHistory(piDir, {
-      ...historyBase,
-      status: "done",
-      reportedStatus: assessment.reportedStatus,
-      rawStatus: assessment.rawStatus,
-      resultValid: assessment.valid,
-      completedAt: Date.now(),
-      // This child lives in SQLite, not a pi session JSONL, so its answer is
-      // recorded here for a later `results_from`. The placeholder must not
-      // become a recorded result — only real assistant output is injectable.
-      ...(output.trim() ? { resultText: truncateResultText(output.trim()) } : {}),
-    });
+    const hasTrail = failoverTrail !== undefined && failoverTrail.length > 0;
+    upsertTaskSessionHistory(
+      piDir,
+      {
+        ...historyBase,
+        ...(actualModel !== undefined ? { model: actualModel } : {}),
+        ...(hasTrail ? { failoverTrail } : {}),
+        status: "done",
+        reportedStatus: assessment.reportedStatus,
+        rawStatus: assessment.rawStatus,
+        resultValid: assessment.valid,
+        completedAt: Date.now(),
+        // This child lives in SQLite, not a pi session JSONL, so its answer is
+        // recorded here for a later `results_from`. The placeholder must not
+        // become a recorded result — only real assistant output is injectable.
+        ...(output.trim() ? { resultText: truncateResultText(output.trim()) } : {}),
+      },
+      hasTrail ? undefined : { clear: ["failoverTrail"] },
+    );
     foregroundTask.status = "done";
     foregroundTask.result = finalOutput;
     taskWidget.noteTaskFinished(id, foregroundTask, Date.now());

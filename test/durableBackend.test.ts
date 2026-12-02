@@ -4888,3 +4888,294 @@ test("a real storage failure mid-run does not orphan the run: restart recovery d
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("durable restart recovery delivers fallback notice with Status line first when failover happened before restart", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-durable-failover-recover-"));
+  const piDir = join(root, ".pi");
+  const databasePath = durableDatabasePath(piDir);
+  const realConsoleError = console.error;
+  console.error = () => {};
+  let blocker: { exec(sql: string): void; close(): void } | undefined;
+  try {
+    const sentProcess1: Array<{ content?: string; details?: Record<string, unknown> }> = [];
+    const sentProcess2: Array<{ content?: string; details?: Record<string, unknown> }> = [];
+    const calls: string[] = [];
+    const models = createModels();
+    const faux = fauxProvider({ models: [{ id: "primary" }, { id: "fallback" }] });
+    const provider = faux.provider.id;
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      () => {
+        calls.push("primary");
+        return fauxAssistantMessage("", {
+          stopReason: "error",
+          errorMessage: "Monthly usage limit reached",
+        });
+      },
+      async () => {
+        calls.push("fallback");
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        return fauxAssistantMessage("Status: success\nRecovered on fallback.");
+      },
+      () => {
+        calls.push("fallback-recovered");
+        return fauxAssistantMessage("Status: success\nRecovered on fallback.");
+      },
+    ]);
+    const modelRegistry: DurableRuntimeModelRegistry = {
+      getAll: () => models.getAllModels() as never,
+      find: (p, id) => models.getModel(p, id),
+      streamSimple: (model, context, options) => models.streamSimple(model, context, options),
+    };
+
+    const taskId = "t-failover-restart-recover";
+    await executeDurableTask({
+      id: taskId,
+      agent: {
+        name: "general",
+        description: "Failover recovery",
+        body: "",
+        source: "project",
+        path: "test-agent.md",
+        model: `${provider}/primary`,
+        modelSpecs: [{ model: `${provider}/primary` }, { model: `${provider}/fallback` }],
+      },
+      description: "Survive restart after failover",
+      sessionName: `task-${taskId}`,
+      prompt: "SECRET_PROMPT_DO_NOT_PERSIST",
+      cwd: root,
+      toolCallId: "call-failover-restart",
+      ctx: { modelRegistry } as never,
+      pi: { sendMessage: (message: { content?: string; details?: Record<string, unknown> }) => { sentProcess1.push(message); } } as never,
+      piDir,
+      artifactsDir: join(piDir, "artifacts"),
+      isBackground: true,
+      backgroundTasks: new Map(),
+      foregroundTasks: new Map(),
+      deliveryGuard: new DeliveryGuard(),
+      taskWidget: { openTaskView() {}, closeTaskView() {}, registerAutoMirror() {}, noteTaskFinished() {}, setLiveTranscript() {} } as never,
+      clearTaskWidgetIfIdle: () => {},
+      ensureTaskWidget: () => {},
+      enqueueDelivery: (delivery) => delivery(),
+    });
+
+    // Wait for primary to fail over and fallback to reach the model.
+    for (let waited = 0; waited < 10_000 && calls.length < 2; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(calls, ["primary", "fallback"]);
+
+    // Verify primaryModel, model, and failoverTrail are already persisted mid-run.
+    const midRunRow = readTaskSessionHistory(piDir).find((entry) => entry.id === taskId);
+    assert.equal(midRunRow?.status, "running");
+    assert.equal(midRunRow?.primaryModel, `${provider}/primary`);
+    assert.equal(midRunRow?.model, `${provider}/fallback`);
+    assert.deepEqual(midRunRow?.failoverTrail, [
+      { model: `${provider}/primary`, reason: "durable subagent failed: model_error: Monthly usage limit reached" },
+    ]);
+    assert.doesNotMatch(JSON.stringify(midRunRow), /SECRET_PROMPT_DO_NOT_PERSIST/);
+
+    // Simulate process interruption during fallback: block SQLite writes so process 1 exits
+    // via SessionFailed while keeping history `running` for the restarted process.
+    const { DatabaseSync } = await import("node:sqlite");
+    blocker = new DatabaseSync(databasePath);
+    blocker.exec("BEGIN EXCLUSIVE");
+    for (let waited = 0; waited < 15_000 && sentProcess1.length === 0; waited += 50) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    blocker.exec("ROLLBACK");
+    blocker.close();
+    blocker = undefined;
+    assert.equal(sentProcess1[0]?.details?.phase, "failed");
+    assert.equal(
+      readTaskSessionHistory(piDir).find((entry) => entry.id === taskId)?.status,
+      "running",
+    );
+
+    // Restarted process (fresh in-memory state, history row survives): resume and deliver.
+    await resumeDurableAfterRestart({
+      pi: { sendMessage: (message: { content?: string; details?: Record<string, unknown> }) => { sentProcess2.push(message); } } as never,
+      piDir,
+      databasePath,
+      modelRegistry,
+    });
+    for (let waited = 0; waited < 10_000 && sentProcess2.length < 1; waited += 50) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(sentProcess2.length, 1);
+    const delivered = sentProcess2[0]!;
+    assert.equal(delivered.details?.phase, "done");
+    const resultText = String(delivered.details?.result ?? "");
+    const content = delivered.content ?? "";
+    assert.ok(
+      resultText.startsWith("Status: success\nRecovered on fallback."),
+      `Status line must lead the result text; got: ${resultText}`,
+    );
+    const expectedNotice = `[pi-task] Finished on fallback model ${provider}/fallback after:\n1. ${provider}/primary: durable subagent failed: model_error: Monthly usage limit reached`;
+    assert.ok(resultText.endsWith(expectedNotice), `resultText must append fallback notice: ${resultText}`);
+    const statusIdx = content.indexOf("Status: success");
+    const noticeIdx = content.indexOf(expectedNotice);
+    assert.ok(statusIdx >= 0 && noticeIdx > statusIdx, "notice must be appended after Status line, never prepended");
+
+    const settledRow = readTaskSessionHistory(piDir).find((entry) => entry.id === taskId);
+    assert.equal(settledRow?.status, "done");
+    assert.equal(settledRow?.model, `${provider}/fallback`);
+    assert.ok(settledRow?.resultText?.startsWith("Status: success\nRecovered on fallback."));
+    assert.ok(settledRow?.resultText?.includes(expectedNotice));
+  } finally {
+    console.error = realConsoleError;
+    try { blocker?.exec("ROLLBACK"); blocker?.close(); } catch { /* already closed */ }
+    const handle = await openDurableHarness(piDir, { databasePath }).catch(() => undefined);
+    if (handle) await handle.harness.close(handle.context);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("durable failover history write failure is best-effort and resumed run clears stale failoverTrail", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-durable-failover-resume-clear-"));
+  const piDir = join(root, ".pi");
+  const databasePath = durableDatabasePath(piDir);
+  const realConsoleError = console.error;
+  console.error = () => {};
+  try {
+    const models = createModels();
+    const faux = fauxProvider({ models: [{ id: "primary" }, { id: "fallback" }] });
+    const provider = faux.provider.id;
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "Monthly usage limit reached" }),
+      () => fauxAssistantMessage("Status: success\nFirst run on fallback."),
+      () => fauxAssistantMessage("Status: success\nSecond run on primary."),
+    ]);
+    const modelRegistry: DurableRuntimeModelRegistry = {
+      getAll: () => models.getAllModels() as never,
+      find: (p, id) => models.getModel(p, id),
+      streamSimple: (model, context, options) => models.streamSimple(model, context, options),
+    };
+
+    // Best-effort: an unwritable history file during onFailover must not fail the durable run.
+    const bestEffort = await executeDurableTask({
+      id: "t-failover-best-effort",
+      agent: {
+        name: "general",
+        description: "Best effort",
+        body: "",
+        source: "project",
+        path: "test-agent.md",
+        model: `${provider}/primary`,
+        modelSpecs: [{ model: `${provider}/primary` }, { model: `${provider}/fallback` }],
+      },
+      description: "Best effort",
+      sessionName: "task-t-failover-best-effort",
+      prompt: "First.",
+      cwd: root,
+      toolCallId: "call-be",
+      ctx: { modelRegistry } as never,
+      pi: {} as never,
+      piDir,
+      artifactsDir: join(piDir, "artifacts"),
+      isBackground: false,
+      backgroundTasks: new Map(),
+      foregroundTasks: new Map(),
+      deliveryGuard: new DeliveryGuard(),
+      taskWidget: { openTaskView() {}, closeTaskView() {}, registerAutoMirror() {}, noteTaskFinished() {}, setLiveTranscript() {} } as never,
+      clearTaskWidgetIfIdle: () => {},
+      ensureTaskWidget: () => {},
+      enqueueDelivery: (delivery) => delivery(),
+      runTask: async (opts) => {
+        writeFileSync(join(piDir, "task-session-history.json"), "{corrupt", "utf8");
+        opts.onFailover?.({
+          primaryModel: `${provider}/primary`,
+          model: `${provider}/fallback`,
+          trail: [{ model: `${provider}/primary`, reason: "429" }],
+        });
+        writeFileSync(join(piDir, "task-session-history.json"), "[]", "utf8");
+        return {
+          conversationId: "be-child",
+          answer: "Status: success\nSurvived.",
+          usage: { models: {}, tools: {}, totals: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costTotal: 0 } },
+          primaryModel: `${provider}/primary`,
+          model: `${provider}/fallback`,
+          fallback: { model: `${provider}/fallback`, trail: [`${provider}/primary: 429`] },
+          failoverTrail: [{ model: `${provider}/primary`, reason: "429" }],
+        };
+      },
+    });
+    assert.equal(bestEffort.details?.phase, "done");
+
+    const taskId = "t-failover-resume-clear";
+    const first = await executeDurableTask({
+      id: taskId,
+      agent: {
+        name: "general",
+        description: "First run",
+        body: "",
+        source: "project",
+        path: "test-agent.md",
+        model: `${provider}/primary`,
+        modelSpecs: [{ model: `${provider}/primary` }, { model: `${provider}/fallback` }],
+      },
+      description: "First run",
+      sessionName: `task-${taskId}`,
+      prompt: "First.",
+      cwd: root,
+      toolCallId: "call-1",
+      ctx: { modelRegistry } as never,
+      pi: {} as never,
+      piDir,
+      artifactsDir: join(piDir, "artifacts"),
+      isBackground: false,
+      backgroundTasks: new Map(),
+      foregroundTasks: new Map(),
+      deliveryGuard: new DeliveryGuard(),
+      taskWidget: { openTaskView() {}, closeTaskView() {}, registerAutoMirror() {}, noteTaskFinished() {}, setLiveTranscript() {} } as never,
+      clearTaskWidgetIfIdle: () => {},
+      ensureTaskWidget: () => {},
+      enqueueDelivery: (delivery) => delivery(),
+    });
+    assert.equal(first.details?.phase, "done");
+    const afterFirst = readTaskSessionHistory(piDir).find((entry) => entry.id === taskId);
+    assert.equal(afterFirst?.model, `${provider}/fallback`);
+    assert.equal(afterFirst?.failoverTrail?.length, 1);
+
+    // Resumed run of the same task id succeeds on primary: stale failoverTrail must be cleared.
+    const second = await executeDurableTask({
+      id: taskId,
+      agent: {
+        name: "general",
+        description: "Resumed run",
+        body: "",
+        source: "project",
+        path: "test-agent.md",
+        model: `${provider}/primary`,
+        modelSpecs: [{ model: `${provider}/primary` }, { model: `${provider}/fallback` }],
+      },
+      description: "Resumed run",
+      sessionName: `task-${taskId}`,
+      prompt: "Second.",
+      cwd: root,
+      toolCallId: "call-2",
+      ctx: { modelRegistry } as never,
+      pi: {} as never,
+      piDir,
+      artifactsDir: join(piDir, "artifacts"),
+      isBackground: false,
+      backgroundTasks: new Map(),
+      foregroundTasks: new Map(),
+      deliveryGuard: new DeliveryGuard(),
+      taskWidget: { openTaskView() {}, closeTaskView() {}, registerAutoMirror() {}, noteTaskFinished() {}, setLiveTranscript() {} } as never,
+      clearTaskWidgetIfIdle: () => {},
+      ensureTaskWidget: () => {},
+      enqueueDelivery: (delivery) => delivery(),
+    });
+    assert.equal(second.details?.phase, "done");
+    const afterSecond = readTaskSessionHistory(piDir).find((entry) => entry.id === taskId);
+    assert.equal(afterSecond?.model, `${provider}/primary`);
+    assert.equal(afterSecond?.failoverTrail, undefined);
+  } finally {
+    console.error = realConsoleError;
+    const handle = await openDurableHarness(piDir, { databasePath }).catch(() => undefined);
+    if (handle) await handle.harness.close(handle.context);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

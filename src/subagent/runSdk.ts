@@ -12,8 +12,10 @@ import {
   errorMessageOf,
   failoverExhaustedError,
   fallbackSuccessNotice,
+  formatFailoverReason,
   planModelChain,
   shouldRetrySdkWithNextModel,
+  type FailoverTrailEntry,
 } from "../model-failover.js";
 import type { AgentConfig, AgentModelSpec } from "../helpers.js";
 import type {
@@ -46,6 +48,14 @@ export interface RunSdkSubagentOptions {
    * Return an unsubscribe function that will be called on cleanup.
    */
   onSession?: (session: AgentSession) => () => void;
+  /** Called each time model failover advances to the next model in the chain. */
+  onFailover?: (info: {
+    primaryModel: string;
+    model: string;
+    trail: FailoverTrailEntry[];
+  }) => void;
+  /** Test seam for session creation; production uses pi-coding-agent's createAgentSession. */
+  createSession?: typeof import("@earendil-works/pi-coding-agent").createAgentSession;
 }
 
 export function buildSdkResourceLoaderOptions(options: {
@@ -369,6 +379,9 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
   output: string;
   sessionId?: string;
   sessionPath?: string;
+  primaryModel?: string;
+  model?: string;
+  failoverTrail?: FailoverTrailEntry[];
 }> {
   const { createAgentSession, DefaultResourceLoader, getAgentDir, SettingsManager } =
     await import("@earendil-works/pi-coding-agent");
@@ -388,7 +401,7 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
     thinkingLevel: string | undefined,
     deadline: number | undefined,
     state: { hadAssistantOutput: boolean; explicitModelChange: boolean },
-  ): Promise<{ output: string; sessionId?: string; sessionPath?: string }> => {
+  ): Promise<{ output: string; sessionId?: string; sessionPath?: string; model?: string }> => {
     const agentDir = getAgentDir();
     const modelRuntime = await createSdkChildModelRuntime(options.ctx, agentDir);
     const settingsManager = SettingsManager.create(options.cwd, agentDir, {
@@ -416,7 +429,8 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
     let session: AgentSession | undefined;
     let unsubSession: (() => void) | undefined;
     try {
-      ({ session } = await createAgentSession({
+      const createSession = options.createSession ?? createAgentSession;
+      ({ session } = await createSession({
         cwd: options.cwd,
         agentDir,
         modelRuntime: modelRuntime ?? undefined,
@@ -468,9 +482,13 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
 
       const sessionId = childSession.sessionId;
       const sessionPath = childSession.sessionFile;
+      const activeModel = childSession.model ?? model;
+      const resolvedModel = activeModel
+        ? `${activeModel.provider}/${activeModel.id}`
+        : undefined;
       const result = getFinalAssistantResult(childSession.messages);
       if ("error" in result) throw new Error(result.error);
-      return { output: result.output, sessionId, sessionPath };
+      return { output: result.output, sessionId, sessionPath, model: resolvedModel };
     } catch (error) {
       state.hadAssistantOutput = assistantOutputProduced(session?.messages ?? []);
       const current = session?.model;
@@ -494,6 +512,28 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
       : undefined;
     let firstError: Error | undefined;
     const trail: string[] = [];
+    const trailEntries: FailoverTrailEntry[] = [];
+    const ctxModelLabel = options.ctx.model
+      ? `${options.ctx.model.provider}/${options.ctx.model.id}`
+      : undefined;
+    const primaryModelLabel = attempts[0]?.model || ctxModelLabel;
+    const notifyFailover = (failedLabel: string, reasonText: string, nextIndex: number) => {
+      trailEntries.push({
+        model: failedLabel,
+        reason: formatFailoverReason(reasonText),
+      });
+      const nextSpec = attempts[nextIndex];
+      const nextLabel = nextSpec?.model || ctxModelLabel || "(default)";
+      try {
+        options.onFailover?.({
+          primaryModel: primaryModelLabel ?? failedLabel,
+          model: nextLabel,
+          trail: trailEntries.map((entry) => ({ ...entry })),
+        });
+      } catch {
+        // Failover persistence is best-effort and must not fail the run.
+      }
+    };
     for (let index = 0; index < attempts.length; index++) {
       const spec = attempts[index]!;
       const requestedModel = spec.model;
@@ -505,8 +545,12 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
             : "No model available for SDK subagent execution",
         );
         firstError ??= failure;
-        trail.push(`${requestedModel ?? "(default)"}: ${failure.message}`);
-        if (index + 1 < attempts.length) continue;
+        const failedLabel = requestedModel || "(default)";
+        trail.push(`${failedLabel}: ${failure.message}`);
+        if (index + 1 < attempts.length) {
+          notifyFailover(failedLabel, failure.message, index + 1);
+          continue;
+        }
         if (trail.length > 1 && firstError) throw failoverExhaustedError(firstError, trail);
         throw failure;
       }
@@ -519,14 +563,28 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
           deadline,
           state,
         );
-        if (trail.length === 0) return result;
-        const notice = fallbackSuccessNotice(`${model.provider}/${model.id}`, trail);
-        return { ...result, output: `${result.output}\n\n${notice}` };
+        const actualModel = result.model ?? `${model.provider}/${model.id}`;
+        if (trail.length === 0) {
+          return {
+            ...result,
+            primaryModel: primaryModelLabel ?? actualModel,
+            model: actualModel,
+          };
+        }
+        const notice = fallbackSuccessNotice(actualModel, trail);
+        return {
+          ...result,
+          output: `${result.output}\n\n${notice}`,
+          primaryModel: primaryModelLabel ?? actualModel,
+          model: actualModel,
+          failoverTrail: trailEntries.map((entry) => ({ ...entry })),
+        };
       } catch (error) {
         if (error instanceof SdkSubagentInterruptedError) throw error;
         const failure = error instanceof Error ? error : new Error(errorMessageOf(error));
         firstError ??= failure;
-        trail.push(`${requestedModel}: ${failure.message}`);
+        const failedLabel = requestedModel || `${model.provider}/${model.id}`;
+        trail.push(`${failedLabel}: ${failure.message}`);
         if (
           shouldRetrySdkWithNextModel({
             error,
@@ -535,6 +593,7 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
             remaining: attempts.length - index - 1,
           })
         ) {
+          notifyFailover(failedLabel, failure.message, index + 1);
           continue;
         }
         if (trail.length > 1 && firstError) throw failoverExhaustedError(firstError, trail);

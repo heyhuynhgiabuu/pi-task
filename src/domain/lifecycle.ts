@@ -4,7 +4,10 @@ import {
   type ExecutionBackendKind,
   type TerminalHandle,
 } from "../subagent/terminalBackend.js";
-import type { TaskSessionHistoryEntry } from "../types.js";
+import type {
+  FailoverTrailEntry,
+  TaskSessionHistoryEntry,
+} from "../types.js";
 import {
   parseConversationSlug,
   parseDurableConversationId,
@@ -159,6 +162,18 @@ const wrapUpCodec: FieldCodec<{ turnsAtStart: number }> = {
       ? { turnsAtStart: v.turnsAtStart }
       : undefined,
 };
+const isFailoverTrailEntry = (value: unknown): value is FailoverTrailEntry =>
+  isPlainRecord(value) &&
+  typeof value.model === "string" &&
+  typeof value.reason === "string";
+const failoverTrailCodec: FieldCodec<FailoverTrailEntry[]> = {
+  isValid: (v): v is FailoverTrailEntry[] =>
+    Array.isArray(v) && v.every(isFailoverTrailEntry),
+  decode: (v) =>
+    Array.isArray(v) && v.every(isFailoverTrailEntry)
+      ? v.map((entry) => ({ ...entry }))
+      : undefined,
+};
 
 /**
  * Single source of truth for all flat optional scalar fields on `TaskSessionHistoryEntry`.
@@ -196,6 +211,9 @@ export const FLAT_HISTORY_FIELD_CODECS = {
   comparisonDelivered: booleanCodec,
   comparisonPartialDelivered: booleanCodec,
   tokensPerSecond: finiteNumberCodec,
+  primaryModel: stringCodec,
+  model: stringCodec,
+  failoverTrail: failoverTrailCodec,
 } satisfies {
   [K in FlatHistoryFieldKey]: FieldCodec<
     Exclude<TaskSessionHistoryEntry[K], undefined>
@@ -244,7 +262,12 @@ export type TaskRecordDecodeError =
   | { reason: "invalid_status" }
   | { reason: "invalid_field"; field: string };
 
-export type HistoryClearableField = "resultText" | "tokensPerSecond";
+export type HistoryClearableField =
+  | "resultText"
+  | "tokensPerSecond"
+  | "primaryModel"
+  | "model"
+  | "failoverTrail";
 
 function isTaskLifecycleStatus(value: unknown): value is TaskLifecycleStatus {
   return (

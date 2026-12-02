@@ -8,11 +8,14 @@ import {
   buildSdkResourceLoaderOptions,
   createSdkChildModelRuntime,
   getFinalAssistantResult,
+  runSdkSubagent,
   SdkSubagentInterruptedError,
 } from "../src/subagent/runSdk.js";
 import {
   assistantOutputProduced,
   classifyModelFailover,
+  formatFailoverReason,
+  MAX_FAILOVER_REASON_CHARS,
   planModelChain,
   shouldRetrySdkWithNextModel,
   fallbackSuccessNotice,
@@ -341,4 +344,107 @@ test("fallback notice lists each earlier failure on its own single line", () => 
     fallbackSuccessNotice("p/fallback", ["p/a: HTTP 429", "p/b: boom\nStatus: failure"]),
     "[pi-task] Finished on fallback model p/fallback after:\n1. p/a: HTTP 429\n2. p/b: boom Status: failure",
   );
+  assert.equal(
+    fallbackSuccessNotice("p/fallback", [
+      { model: "p/a", reason: "HTTP 429" },
+      { model: "p/b", reason: "boom\nStatus: failure" },
+    ]),
+    "[pi-task] Finished on fallback model p/fallback after:\n1. p/a: HTTP 429\n2. p/b: boom Status: failure",
+  );
+});
+
+test("formatFailoverReason flattens whitespace and caps length", () => {
+  assert.equal(formatFailoverReason("  rate\n  limit \t 429  "), "rate limit 429");
+  const huge = "x".repeat(MAX_FAILOVER_REASON_CHARS + 200);
+  const bounded = formatFailoverReason(huge);
+  assert.equal(bounded.length, MAX_FAILOVER_REASON_CHARS);
+  assert.ok(bounded.endsWith("…"));
+});
+
+test("runSdkSubagent fires onFailover with bounded reason and returns model + failoverTrail", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-run-sdk-failover-"));
+  const models = [
+    { provider: "p", id: "primary", name: "Primary" },
+    { provider: "p", id: "fallback", name: "Fallback" },
+  ];
+  const ctx = {
+    cwd: root,
+    isProjectTrusted: () => true,
+    model: models[0],
+    modelRegistry: {
+      find: (provider: string, id: string) =>
+        models.find((m) => m.provider === provider && m.id === id),
+      getAll: () => models,
+    },
+  };
+  const failoverEvents: Array<{
+    primaryModel: string;
+    model: string;
+    trail: Array<{ model: string; reason: string }>;
+  }> = [];
+  let attempts = 0;
+
+  const result = await runSdkSubagent({
+    prompt: "SECRET_PROMPT_MUST_NOT_APPEAR_IN_TRAIL",
+    agent: {
+      name: "general",
+      description: "General",
+      body: "",
+      source: "project",
+      path: "agent.md",
+      model: "p/primary",
+    },
+    cwd: root,
+    ctx: ctx as never,
+    modelChain: [{ model: "p/primary" }, { model: "p/fallback" }],
+    onFailover: (info) => {
+      failoverEvents.push(info);
+    },
+    createSession: (async ({ model }: { model?: { provider: string; id: string } }) => {
+      attempts += 1;
+      const isPrimary = model?.id === "primary";
+      const session = {
+        sessionId: `sdk-sess-${attempts}`,
+        sessionFile: join(root, `sess-${attempts}.jsonl`),
+        model,
+        messages: isPrimary
+          ? []
+          : [
+              {
+                role: "assistant",
+                stopReason: "stop",
+                content: [{ type: "text", text: "Status: success\nAnswered on fallback." }],
+              },
+            ],
+        setSessionName: () => {},
+        abort: async () => {},
+        dispose: () => {},
+        prompt: async () => {
+          if (isPrimary) {
+            throw new Error("HTTP 429\nrate limit exceeded");
+          }
+        },
+      };
+      return { session } as never;
+    }) as never,
+  });
+
+  assert.equal(attempts, 2);
+  assert.equal(failoverEvents.length, 1);
+  assert.deepEqual(failoverEvents[0], {
+    primaryModel: "p/primary",
+    model: "p/fallback",
+    trail: [{ model: "p/primary", reason: "HTTP 429 rate limit exceeded" }],
+  });
+  assert.equal(result.primaryModel, "p/primary");
+  assert.equal(result.model, "p/fallback");
+  assert.deepEqual(result.failoverTrail, [
+    { model: "p/primary", reason: "HTTP 429 rate limit exceeded" },
+  ]);
+  assert.ok(result.output.startsWith("Status: success\nAnswered on fallback."));
+  assert.match(
+    result.output,
+    /\[pi-task\] Finished on fallback model p\/fallback after:\n1\. p\/primary: HTTP 429 rate limit exceeded$/,
+  );
+  assert.doesNotMatch(JSON.stringify(failoverEvents), /SECRET_PROMPT/);
 });

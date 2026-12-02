@@ -9,6 +9,23 @@
  */
 
 import type { AgentModelSpec } from "./helpers.js";
+import type { FailoverTrailEntry } from "./types.js";
+
+export type { FailoverTrailEntry };
+
+/** Cap persisted failover reason text so a huge provider error cannot bloat history. */
+export const MAX_FAILOVER_REASON_CHARS = 500;
+
+/** Flatten whitespace and bound a failure reason to a safe single-line excerpt. */
+export function formatFailoverReason(
+  reason: string,
+  maxChars = MAX_FAILOVER_REASON_CHARS,
+): string {
+  const normalized = reason.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) return normalized;
+  if (maxChars <= 1) return "…".slice(0, maxChars);
+  return `${normalized.slice(0, maxChars - 1)}…`;
+}
 
 /** Why an attempt was considered safe to retry on the next model. */
 export type ModelFailoverReason =
@@ -188,9 +205,18 @@ export function shouldRetrySdkWithNextModel(input: {
  * failure is flattened to one line so a provider error cannot pass for the
  * child's `Status:` line.
  */
-export function fallbackSuccessNotice(model: string, trail: readonly string[]): string {
+export function fallbackSuccessNotice(
+  model: string,
+  trail: readonly (string | FailoverTrailEntry)[],
+): string {
   const lines = trail
-    .map((entry, index) => `${index + 1}. ${entry.replace(/\s+/g, " ").trim()}`)
+    .map((entry, index) => {
+      const text =
+        typeof entry === "string"
+          ? entry
+          : `${entry.model}: ${entry.reason}`;
+      return `${index + 1}. ${text.replace(/\s+/g, " ").trim()}`;
+    })
     .join("\n");
   return `[pi-task] Finished on fallback model ${model} after:\n${lines}`;
 }

@@ -13,9 +13,11 @@ import { basename, dirname, join } from "node:path";
 import {
   decodeTaskRecord,
   encodeTaskRecord,
+  KNOWN_HISTORY_KEYS,
   mergeTaskHistoryFields,
   type HistoryClearableField,
   type TaskRecord,
+  type TaskRecordDecodeError,
 } from "./domain/lifecycle.js";
 import { deriveTaskResultText, truncateResultText } from "./result-passing.js";
 import { isTerminalHandle, type TerminalHandle } from "./subagent/terminalBackend.js";
@@ -316,6 +318,25 @@ function parseTaskSessionHistory(parsed: unknown): TaskSessionHistoryEntry[] {
   return decodeTaskHistoryRecords(parsed).map(encodeTaskRecord);
 }
 
+const MAX_REPORTED_UNDECODABLE_ROWS = 256;
+const reportedUndecodableHistoryRows = new Set<string>();
+
+function reportUndecodableHistoryRow(
+  raw: unknown,
+  error: TaskRecordDecodeError,
+): void {
+  const rowId =
+    isHistoryObject(raw) && typeof raw.id === "string" && raw.id.length > 0
+      ? raw.id
+      : "<unknown>";
+  if (reportedUndecodableHistoryRows.has(rowId)) return;
+  if (reportedUndecodableHistoryRows.size >= MAX_REPORTED_UNDECODABLE_ROWS) return;
+  reportedUndecodableHistoryRows.add(rowId);
+  const reason =
+    error.reason === "invalid_field" ? `${error.reason}:${error.field}` : error.reason;
+  console.error(`[pi-task] Skipped undecodable task history row (${rowId}): ${reason}.`);
+}
+
 function decodeTaskHistoryRecords(parsed: unknown): TaskRecord[] {
   if (!Array.isArray(parsed)) return [];
   // The history file is persisted state: drop undecodable elements (null,
@@ -325,6 +346,7 @@ function decodeTaskHistoryRecords(parsed: unknown): TaskRecord[] {
   for (const item of parsed) {
     const decoded = decodeTaskRecord(item);
     if (decoded.ok) records.push(decoded.value);
+    else reportUndecodableHistoryRow(item, decoded.error);
   }
   return records;
 }
@@ -400,6 +422,20 @@ function isHistoryObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function sanitizeIncomingHistoryFields(
+  record: TaskSessionHistoryEntry,
+): Record<string, unknown> {
+  const raw: Record<string, unknown> = {
+    ...(record as unknown as Record<string, unknown>),
+  };
+  // JSON.stringify turned Infinity/NaN timeoutMs into null in v0.19.x; drop
+  // non-finite timeoutMs on write so an unbounded timeout does not fail decode.
+  if (typeof raw.timeoutMs === "number" && !Number.isFinite(raw.timeoutMs)) {
+    delete raw.timeoutMs;
+  }
+  return raw;
+}
+
 export function upsertTaskSessionHistory(
   piDir: string,
   entry: TaskSessionHistoryEntry,
@@ -408,6 +444,7 @@ export function upsertTaskSessionHistory(
   const file = getTaskSessionHistoryPath(piDir);
   const { record, clear } = withSettledResultText(entry, options?.clear);
   const clearSet = new Set<HistoryClearableField>(clear);
+  const incomingRaw = sanitizeIncomingHistoryFields(record);
   withFileLock(file, () => {
     const parsed = readDurableJson(file);
     if (parsed !== undefined && !Array.isArray(parsed)) unreadableShape(file);
@@ -415,21 +452,26 @@ export function upsertTaskSessionHistory(
     const idx = rawEntries.findIndex(
       (existing) => isHistoryObject(existing) && existing.id === record.id,
     );
-    const existingRaw = idx >= 0 && isHistoryObject(rawEntries[idx])
-      ? rawEntries[idx]
-      : {};
-    const merged = mergeTaskHistoryFields(
-      existingRaw,
-      record as unknown as Record<string, unknown>,
-      clearSet,
-    );
+    let baseRaw: Record<string, unknown> = {};
+    if (idx >= 0 && isHistoryObject(rawEntries[idx])) {
+      const existingEntry = rawEntries[idx];
+      if (decodeTaskRecord(existingEntry).ok) {
+        baseRaw = existingEntry;
+      } else {
+        // Corrupt/undecodable prior row for this id: keep only safe unknown
+        // keys so stale undecodable known fields (e.g. timeoutMs: null or a
+        // future backend) cannot poison the new write.
+        for (const [key, value] of Object.entries(existingEntry)) {
+          if (!KNOWN_HISTORY_KEYS.has(key) && value !== undefined) {
+            baseRaw[key] = value;
+          }
+        }
+      }
+    }
+    const merged = mergeTaskHistoryFields(baseRaw, incomingRaw, clearSet);
     const decoded = decodeTaskRecord(merged);
     if (!decoded.ok) {
-      throw new Error(
-        `Invalid task history record for ${String(record.id)}: ${decoded.error.reason}${
-          decoded.error.reason === "invalid_field" ? ` (${decoded.error.field})` : ""
-        }`,
-      );
+      throw new DurableStateError(file, "shape");
     }
     const encoded = encodeTaskRecord(decoded.value);
     if (idx >= 0) {

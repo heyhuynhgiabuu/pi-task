@@ -963,7 +963,11 @@ export function resolveTaskTimeoutMs(
   ) {
     return { timeoutMs: globalTimeoutMs };
   }
-  return { timeoutMs: timeoutMinutes * 60_000, timeoutMinutes };
+  const timeoutMs = timeoutMinutes * 60_000;
+  if (!Number.isFinite(timeoutMs)) {
+    return { timeoutMs: globalTimeoutMs };
+  }
+  return { timeoutMs, timeoutMinutes };
 }
 
 /**

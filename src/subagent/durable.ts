@@ -16,6 +16,7 @@ import { join, resolve, sep } from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { readTaskSessionHistory } from "../conversation.js";
 import { decodeTaskRecord } from "../domain/lifecycle.js";
+import { assertNever } from "../domain/result.js";
 import { isStaleExtensionCtxError } from "../stale-ctx.js";
 import { DurableTranscript, type DurableChildHistoryTranscript } from "../panel/durable-transcript.js";
 import { MAX_TRANSCRIPT_ITEMS } from "../panel/transcript.js";
@@ -2275,10 +2276,20 @@ async function scopedDurableHistory(
     const conversationId = String(owned.conversationId);
     // A missing legacy field may be recovered only from the task-id-specific
     // durable owner map. Any recorded value remains an assertion to verify.
-    const recordedConversationId =
-      decoded.value.child.binding.kind === "created"
-        ? decoded.value.child.binding.durableConversationId
-        : undefined;
+    let recordedConversationId: string | undefined;
+    switch (decoded.value.child.binding.kind) {
+      case "created":
+        recordedConversationId = decoded.value.child.binding.durableConversationId;
+        break;
+      case "invalid":
+        recordedConversationId = decoded.value.child.binding.rawConversationId;
+        break;
+      case "unsubmitted":
+        recordedConversationId = undefined;
+        break;
+      default:
+        return assertNever(decoded.value.child.binding);
+    }
     if (recordedConversationId !== undefined && recordedConversationId !== conversationId) {
       return undefined;
     }

@@ -238,8 +238,9 @@ export async function executeTerminalTask({
     ...(() => {
       const resolved = resolveTaskTimeoutMs(timeoutMinutes, envHardTimeoutMs());
       return {
-        ...(resolved.timeoutMinutes !== undefined ? { timeoutMinutes: resolved.timeoutMinutes } : {}),
-        ...(timeoutMinutes !== undefined ? { timeoutMs: resolved.timeoutMs } : {}),
+        ...(resolved.timeoutMinutes !== undefined
+          ? { timeoutMinutes: resolved.timeoutMinutes, timeoutMs: resolved.timeoutMs }
+          : {}),
       };
     })(),
     ...(maxRetries !== undefined && maxRetries > 0 ? { maxRetries } : {}),

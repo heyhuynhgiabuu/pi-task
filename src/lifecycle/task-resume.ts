@@ -143,6 +143,7 @@ export function resolveTaskResume({
         resume = true;
         break;
       case "unsubmitted":
+      case "invalid":
         intent = {
           kind: "retry-unsubmitted-durable",
           id,

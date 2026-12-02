@@ -15,12 +15,18 @@ import {
 import {
   decodeTaskRecord,
   encodeTaskRecord,
+  FLAT_HISTORY_FIELD_CODECS,
   mergeTaskHistoryFields,
+  type FlatHistoryFieldKey,
   type TaskLifecycleState,
   type TaskRecord,
 } from "../src/domain/lifecycle.js";
+import { resolveTaskTimeoutMs } from "../src/helpers.js";
 import { resolveTaskResume } from "../src/lifecycle/task-resume.js";
 import { DeliveryGuard } from "../src/panel/delivery.js";
+import { readDurableTaskHistoryTranscript, runDurableTask } from "../src/subagent/durable.js";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import type { TaskSessionHistoryEntry } from "../src/types.js";
 
 function withTempPiDir(fn: (piDir: string) => void): void {
@@ -232,6 +238,47 @@ test("round-trip corpus of v0.19.x real-shaped rows preserves exact JSON equalit
       background: true,
       cleanupPending: true,
       cleanupPhase: "failed",
+    },
+    // cross-child shape: backend "sdk" with paneId
+    {
+      id: "task-sdk-with-pane",
+      agentType: "general",
+      description: "sdk with pane",
+      sessionName: "task-sdk-with-pane",
+      backend: "sdk",
+      paneId: "%1",
+      startedAt: 100,
+      status: "running",
+      background: true,
+    },
+    // cross-child shape: runtime "claude" with backend "durable" + durable fields
+    {
+      id: "task-claude-durable-shape",
+      agentType: "general",
+      description: "claude durable cross-shape",
+      sessionName: "task-claude-durable-shape",
+      runtime: "claude",
+      backend: "durable",
+      claudeSessionId: "11111111-2222-4333-8444-555555555555",
+      durableRequestId: "pi-task:task-claude-durable-shape:call-1",
+      durableStore: "durable/sessions/s1.sqlite",
+      startedAt: 100,
+      completedAt: 200,
+      status: "done",
+      background: true,
+    },
+    // legacy test fixture shape: backend "terminal" (from agent-history.integration.test.ts)
+    {
+      id: "task-backend-terminal",
+      agentType: "general",
+      description: "backend terminal",
+      sessionName: "task-backend-terminal",
+      backend: "terminal",
+      sessionRef: "/tmp/pi/sessions/terminal.jsonl",
+      startedAt: 100,
+      completedAt: 200,
+      status: "failed",
+      background: true,
     },
   ];
 
@@ -629,5 +676,294 @@ test("resolveTaskResume routes durable resume from ChildRef binding tag", () => 
       assert.equal(unsubmittedRes.resume, false);
       assert.equal(unsubmittedRes.intent.kind, "retry-unsubmitted-durable");
     }
+  });
+});
+
+test("same-id corrupt prior row does not block a later valid upsert, and preserves unknown additive fields", () => {
+  withTempPiDir((piDir) => {
+    const historyFile = join(piDir, "task-session-history.json");
+    writeFileSync(
+      historyFile,
+      JSON.stringify([
+        {
+          id: "t-corrupt-prior",
+          status: "done",
+          backend: "future-backend-v3",
+          timeoutMs: null,
+          wrapUp: null,
+          customAdditive: "keep-me",
+        },
+      ]),
+      "utf-8",
+    );
+
+    upsertTaskSessionHistory(piDir, {
+      id: "t-corrupt-prior",
+      agentType: "general",
+      description: "recovered write",
+      sessionName: "task-t-corrupt-prior",
+      startedAt: 500,
+      piDir,
+      dir: join(piDir, "artifacts"),
+      backend: "durable",
+      status: "running",
+      background: false,
+    });
+
+    const raw = JSON.parse(readFileSync(historyFile, "utf-8")) as Array<Record<string, unknown>>;
+    assert.equal(raw.length, 1);
+    assert.equal(raw[0]?.status, "running");
+    assert.equal(raw[0]?.backend, "durable");
+    assert.equal(raw[0]?.timeoutMs, undefined);
+    assert.equal(raw[0]?.wrapUp, undefined);
+    assert.equal(raw[0]?.customAdditive, "keep-me");
+  });
+});
+
+test("invalid upsert throws DurableStateError and non-finite timeoutMs does not throw", () => {
+  withTempPiDir((piDir) => {
+    assert.throws(
+      () =>
+        upsertTaskSessionHistory(piDir, {
+          id: "",
+          agentType: "general",
+          description: "invalid id",
+          sessionName: "task-invalid",
+          startedAt: 100,
+          piDir,
+          dir: join(piDir, "artifacts"),
+          status: "done",
+          background: false,
+        }),
+      (error: unknown) => error instanceof DurableStateError && error.reason === "shape",
+    );
+
+    assert.doesNotThrow(() =>
+      upsertTaskSessionHistory(piDir, {
+        id: "t-inf-timeout",
+        agentType: "general",
+        description: "infinite timeout",
+        sessionName: "task-t-inf-timeout",
+        startedAt: 100,
+        piDir,
+        dir: join(piDir, "artifacts"),
+        timeoutMs: Number.POSITIVE_INFINITY,
+        status: "running",
+        background: false,
+      }),
+    );
+
+    const saved = findTaskSessionHistory(piDir, "t-inf-timeout");
+    assert.ok(saved);
+    assert.equal(saved.timeoutMs, undefined);
+
+    assert.deepEqual(resolveTaskTimeoutMs(1e308, 30 * 60_000), {
+      timeoutMs: 30 * 60_000,
+    });
+  });
+});
+
+test("every key in FLAT_HISTORY_FIELD_CODECS round-trips identically through decodeTaskRecord and encodeTaskRecord", () => {
+  const sampleValues: {
+    [K in FlatHistoryFieldKey]: Exclude<TaskSessionHistoryEntry[K], undefined>;
+  } = {
+    agentType: "reviewer",
+    description: "descriptor round-trip",
+    sessionName: "task-descriptor",
+    startedAt: 1000,
+    piDir: "/tmp/pi",
+    dir: "/tmp/pi/artifacts",
+    cwd: "/tmp/repo",
+    background: true,
+    maxTurns: 12,
+    timeoutMinutes: 10,
+    timeoutMs: 600_000,
+    maxRetries: 2,
+    retryCount: 1,
+    nextRetryAt: 2000,
+    lastRetryReason: "rate_limit",
+    turnBaseline: 3,
+    wrapUp: { turnsAtStart: 10 },
+    ownerSessionId: "sess-1",
+    ownerLeafId: "leaf-1",
+    ownerPid: 4321,
+    intentHash: "hash-1",
+    cleanupPending: true,
+    cleanupPhase: "done",
+    comparisonGroupId: "cmp-1",
+    comparisonModel: "model-a",
+    comparisonDescription: "cmp desc",
+    comparisonIndex: 1,
+    comparisonDelivered: true,
+    comparisonPartialDelivered: false,
+    tokensPerSecond: 55.5,
+  };
+
+  for (const key of Object.keys(FLAT_HISTORY_FIELD_CODECS) as FlatHistoryFieldKey[]) {
+    const row: Record<string, unknown> = {
+      id: `t-field-${key}`,
+      status: "done",
+      [key]: sampleValues[key],
+    };
+    const decoded = decodeTaskRecord(row);
+    assert.equal(decoded.ok, true, `field ${key} must decode`);
+    if (!decoded.ok) continue;
+    const encoded = encodeTaskRecord(decoded.value);
+    assert.deepEqual(encoded, row, `field ${key} must round-trip`);
+  }
+});
+
+test("unknownFields survives decode/encode and upsert on the same id", () => {
+  withTempPiDir((piDir) => {
+    const initial = {
+      id: "t-unknown-fields",
+      agentType: "general",
+      description: "unknown fields",
+      sessionName: "task-t-unknown-fields",
+      startedAt: 100,
+      piDir,
+      dir: join(piDir, "artifacts"),
+      status: "running",
+      background: false,
+      futurePrimaryModel: "provider/primary",
+      futureFailoverTrail: ["a", "b"],
+    };
+    const decoded = decodeTaskRecord(initial);
+    assert.equal(decoded.ok, true);
+    if (decoded.ok) {
+      assert.deepEqual(encodeTaskRecord(decoded.value), initial);
+    }
+
+    upsertTaskSessionHistory(piDir, initial as TaskSessionHistoryEntry);
+    upsertTaskSessionHistory(piDir, {
+      id: "t-unknown-fields",
+      agentType: "general",
+      description: "unknown fields",
+      sessionName: "task-t-unknown-fields",
+      startedAt: 100,
+      piDir,
+      dir: join(piDir, "artifacts"),
+      status: "done",
+      completedAt: 250,
+      background: false,
+    });
+
+    const raw = JSON.parse(
+      readFileSync(join(piDir, "task-session-history.json"), "utf-8"),
+    ) as Array<Record<string, unknown>>;
+    assert.equal(raw[0]?.status, "done");
+    assert.equal(raw[0]?.futurePrimaryModel, "provider/primary");
+    assert.deepEqual(raw[0]?.futureFailoverTrail, ["a", "b"]);
+  });
+});
+
+test("readTaskSessionHistory preserves un-normalized conversationId/sessionRef byte-identically and scopedDurableHistory rejects empty conversationId", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-byte-identical-"));
+  const piDir = join(root, ".pi");
+  mkdirSync(piDir, { recursive: true });
+  try {
+    const rawRows = [
+      {
+        id: "t-empty-durable-conv",
+        agentType: "general",
+        description: "empty durable conv",
+        sessionName: "task-t-empty-durable-conv",
+        startedAt: 100,
+        completedAt: 200,
+        piDir,
+        dir: join(piDir, "artifacts"),
+        backend: "durable",
+        conversationId: "",
+        status: "done",
+        background: false,
+      },
+      {
+        id: "t-unnormalized-slug",
+        agentType: "general",
+        description: "raw slug and ref",
+        sessionName: "task-t-unnormalized-slug",
+        startedAt: 100,
+        piDir,
+        dir: join(piDir, "artifacts"),
+        backend: "tmux",
+        conversationId: "  Mixed/Slug  ",
+        sessionRef: "  /tmp/untrimmed.jsonl  ",
+        status: "running",
+        background: true,
+      },
+    ];
+    writeFileSync(join(piDir, "task-session-history.json"), JSON.stringify(rawRows, null, 2));
+
+    const readBack = readTaskSessionHistory(piDir);
+    assert.deepEqual(readBack, rawRows);
+
+    const decodedRows = readTaskHistoryRecords(piDir);
+    assert.equal(decodedRows[0]?.child.kind, "durable");
+    if (decodedRows[0]?.child.kind === "durable") {
+      assert.deepEqual(decodedRows[0].child.binding, {
+        kind: "invalid",
+        rawConversationId: "",
+      });
+    }
+    assert.equal(decodedRows[1]?.child.kind, "terminal-pi");
+    if (decodedRows[1]?.child.kind === "terminal-pi") {
+      assert.equal(decodedRows[1].child.conversationId, undefined);
+      assert.equal(decodedRows[1].child.sessionRef, undefined);
+    }
+
+    // Verify scopedDurableHistory rejects empty conversationId instead of recovering from byOwner.
+    const models = createModels();
+    const faux = fauxProvider({ models: [{ id: "faux-empty-conv" }] });
+    faux.setResponses([fauxAssistantMessage("body")]);
+    models.setProvider(faux.provider);
+    const modelFactory = () => models;
+    await runDurableTask({
+      piDir,
+      taskId: "t-empty-durable-conv",
+      task: "Run child.",
+      models: modelFactory,
+    });
+    await assert.rejects(
+      readDurableTaskHistoryTranscript(piDir, "t-empty-durable-conv", "t-empty-durable-conv", {
+        models: modelFactory,
+      }),
+      /Durable ownership metadata does not match task/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("undecodable history rows emit one bounded console.error per id without row contents", () => {
+  withTempPiDir((piDir) => {
+    const secretPayload = "SECRET_ROW_CONTENT_DO_NOT_LOG";
+    writeFileSync(
+      join(piDir, "task-session-history.json"),
+      JSON.stringify([
+        {
+          id: "t-undecodable-log-1",
+          status: "future-status",
+          description: secretPayload,
+        },
+      ]),
+      "utf-8",
+    );
+
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      readTaskSessionHistory(piDir);
+      readTaskSessionHistory(piDir);
+    } finally {
+      console.error = originalError;
+    }
+
+    assert.equal(logged.length, 1, "dedupes console.error by row id");
+    assert.match(logged[0] ?? "", /t-undecodable-log-1/);
+    assert.match(logged[0] ?? "", /invalid_status/);
+    assert.doesNotMatch(logged[0] ?? "", /SECRET_ROW_CONTENT_DO_NOT_LOG/);
   });
 });

@@ -4,7 +4,14 @@ import {
   readRegistry,
   repairTaskSessionRef,
 } from "../conversation.js";
+import {
+  parseConversationSlug,
+  parseSessionFilePath,
+  parseTaskId,
+} from "../domain/identity.js";
+import type { ResumeIntent } from "../domain/launch-plan.js";
 import { buildTaskFollowUpPrompt } from "../tool/index.js";
+import { taskRejectionToToolResult } from "../tool/rejection.js";
 import type { TaskStartRequest } from "../task-control.js";
 import type { BackgroundTask, RegistryEntry } from "../types.js";
 import { sessionViewOf } from "../panel/delivery.js";
@@ -25,7 +32,11 @@ export interface ConversationResumeResult {
 }
 
 export type ConversationResumeResolution =
-  | { kind: "continue"; id: string; sessionName: string; resumeSessionRef?: string; persistedTaskCwd?: string }
+  | {
+      kind: "continue";
+      intent: Extract<ResumeIntent, { kind: "reopen-terminal" }>;
+      persistedTaskCwd?: string;
+    }
   | { kind: "handled"; result: ConversationResumeResult };
 
 export interface ConversationResumeOptions {
@@ -73,20 +84,12 @@ export function resolveConversationResume({
   if (metadataAgent && metadataAgent !== agentName) {
     return {
       kind: "handled",
-      result: {
-        content: [
-          {
-            type: "text",
-            text: `conversation_id "${conversationId}" belongs to agent "${metadataAgent}", not "${agentName}". Use the original agent_type or start a different conversation_id.`,
-          },
-        ],
-        details: {
-          phase: "failed",
-          error: "conversation_id agent_type mismatch",
-          conversation_id: conversationId,
-        },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "conversation_agent_mismatch",
+        conversationId,
+        expectedAgentType: metadataAgent,
+        requestedAgentType: agentName,
+      }),
     };
   }
 
@@ -94,48 +97,44 @@ export function resolveConversationResume({
   if (entry?.comparisonGroupId || repairedPrevious?.comparisonGroupId) {
     return {
       kind: "handled",
-      result: {
-        content: [{ type: "text", text: "Comparison tasks cannot be resumed individually." }],
-        details: {
-          phase: "failed",
-          error: "resume_unsupported_for_compare",
-          task_id: id,
-        },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "resume_unsupported_for_compare",
+        taskId: id,
+      }),
     };
   }
   persistedTaskCwd = entry?.cwd ?? persistedTaskCwd;
   if (entry?.cleanupPending) {
     return {
       kind: "handled",
-      result: {
-        content: [{ type: "text", text: `Conversation "${conversationId}" is cancelled but backend cleanup is still pending; retry after the resource is cleaned up.` }],
-        details: { phase: "failed", error: "cleanup_pending", task_id: id },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "cleanup_pending",
+        subject: "conversation",
+        target: conversationId,
+        taskId: id,
+      }),
     };
   }
   const entryStatus = entry ? registryEntryStatus(entry) : "missing";
   if (entryStatus === "unavailable") {
     return {
       kind: "handled",
-      result: {
-        content: [{ type: "text", text: "The HerdR session for this conversation is temporarily unavailable. The durable task record was preserved; retry when HerdR reconnects." }],
-        details: { phase: "failed", error: "HerdR temporarily unavailable" },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "herdr_temporarily_unavailable",
+        subject: "conversation",
+      }),
     };
   }
   if (entry && entryStatus === "alive") {
     if (taskParams.background === false) {
       return {
         kind: "handled",
-        result: {
-          content: [{ type: "text", text: `Conversation "${conversationId}" is already running in the background and cannot be relaunched as foreground.` }],
-          details: { phase: "failed", error: "active task cannot run foreground", task_id: id },
-          isError: true,
-        },
+        result: taskRejectionToToolResult({
+          code: "active_task_cannot_run_foreground",
+          subject: "conversation",
+          reference: conversationId,
+          taskId: id,
+        }),
       };
     }
     // The reattached tracker replaces any in-memory one: carry its lifetime
@@ -180,11 +179,12 @@ export function resolveConversationResume({
     if (!steerResult.ok) {
       return {
         kind: "handled",
-        result: {
-          content: [{ type: "text", text: `Conversation "${conversationId}" was restored, but the follow-up prompt could not be delivered (${steerResult.reason}).` }],
-          details: { phase: "failed", error: `resume steering failed: ${steerResult.reason}` },
-          isError: true,
-        },
+        result: taskRejectionToToolResult({
+          code: "resume_steering_failed",
+          subject: "conversation",
+          reference: conversationId,
+          reason: steerResult.reason,
+        }),
       };
     }
 
@@ -213,31 +213,29 @@ export function resolveConversationResume({
     };
   }
 
-  if (!resumeSessionRef) {
+  const parsedTaskId = parseTaskId(id);
+  const conversationSlug = parseConversationSlug(conversationId);
+  const sessionFile = parseSessionFilePath(resumeSessionRef);
+  if (!parsedTaskId || !sessionFile) {
     return {
       kind: "handled",
-      result: {
-        content: [
-          {
-            type: "text",
-            text: `Conversation "${conversationId}" was found, but its session JSONL file could not be resolved. Cannot resume without a --session file path.`,
-          },
-        ],
-        details: {
-          phase: "failed",
-          error: "Conversation session file missing",
-          conversation_id: conversationId,
-        },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "conversation_session_file_missing",
+        conversationId,
+      }),
     };
   }
 
   return {
     kind: "continue",
-    id,
-    sessionName,
-    resumeSessionRef,
+    intent: {
+      kind: "reopen-terminal",
+      id: parsedTaskId,
+      sessionName,
+      sessionFile,
+      ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
+      ...(persistedTaskCwd !== undefined ? { persistedCwd: persistedTaskCwd } : {}),
+    },
     persistedTaskCwd,
   };
 }

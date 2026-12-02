@@ -4,12 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	parseDurableConversationId,
+	parseSessionFilePath,
+	parseTaskId,
+} from "../src/domain/identity.js";
+import { planTaskLaunch } from "../src/domain/launch-plan.js";
 import type { AgentConfig } from "../src/helpers.js";
 import {
 	evaluateDurableConversationGate,
 	prepareTaskExecution,
-	reopensChildSession,
 } from "../src/lifecycle/task-preparation.js";
+import { buildTaskFollowUpPrompt, buildTaskPrompt } from "../src/tool/index.js";
 
 const agent: AgentConfig = {
 	name: "test",
@@ -143,6 +149,8 @@ test("prepareTaskExecution rejects a conversation under the durable preference",
 
 test("a resumed child gets only the new request; a fresh session still gets the first-launch contract", async () => {
 	const artifactsDir = mkdtempSync(join(tmpdir(), "pi-task-resume-prompt-"));
+	let firstLaunchPrompt = "";
+	let followUpPrompt = "";
 	try {
 		const prepared = await prepareTaskExecution({
 			taskParams: { agent_type: "general", prompt: "continue past the ceiling", description: "resume" },
@@ -152,18 +160,83 @@ test("a resumed child gets only the new request; a fresh session still gets the 
 			id: "t-resume-1",
 		});
 		assert(prepared.kind === "continue");
-		assert.match(prepared.promptContent, /## Handoff integrity/);
-		assert.equal(prepared.followUpPrompt, "continue past the ceiling");
+		firstLaunchPrompt = buildTaskPrompt({
+			...prepared.handoff,
+			description: prepared.descText,
+			cwd: prepared.taskCwd,
+		});
+		followUpPrompt = buildTaskFollowUpPrompt(prepared.handoff);
+		assert.match(firstLaunchPrompt, /## Handoff integrity/);
+		assert.equal(followUpPrompt, "continue past the ceiling");
 	} finally {
 		rmSync(artifactsDir, { recursive: true, force: true });
 	}
 
+	const id = parseTaskId("t-resume-1")!;
+	const sessionFile = parseSessionFilePath("/tmp/session.jsonl")!;
+	const durableConversationId = parseDurableConversationId("7")!;
+	const base = {
+		runtime: "pi" as const,
+		compare: false,
+		agentName: "general",
+		firstLaunchPrompt,
+		followUpPrompt,
+	};
+
 	// Terminal backends reopen the --session file; a durable task reopens its child.
-	assert.equal(reopensChildSession({ resume: true, selectedBackend: "tmux" }), true);
-	assert.equal(reopensChildSession({ resume: true, selectedBackend: "herdr" }), true);
-	assert.equal(reopensChildSession({ resume: true, selectedBackend: "durable", resumeBackend: "durable" }), true);
+	for (const backend of ["tmux", "herdr"] as const) {
+		const res = planTaskLaunch({
+			...base,
+			backend,
+			intent: { kind: "reopen-terminal", id, sessionName: "task-t-resume-1", sessionFile },
+		});
+		assert.equal(res.ok, true);
+		if (res.ok) {
+			assert.equal(res.value.mode, "reopen");
+			assert.equal("followUpPrompt" in res.value && res.value.followUpPrompt, followUpPrompt);
+		}
+	}
+	{
+		const res = planTaskLaunch({
+			...base,
+			backend: "durable",
+			intent: {
+				kind: "reopen-durable",
+				id,
+				sessionName: "task-t-resume-1",
+				durableConversationId,
+			},
+		});
+		assert.equal(res.ok, true);
+		if (res.ok) {
+			assert.equal(res.value.mode, "reopen");
+			assert.equal("followUpPrompt" in res.value && res.value.followUpPrompt, followUpPrompt);
+		}
+	}
+
 	// The SDK backend and a terminal task relaunched on durable start fresh sessions.
-	assert.equal(reopensChildSession({ resume: true, selectedBackend: "sdk" }), false);
-	assert.equal(reopensChildSession({ resume: true, selectedBackend: "durable" }), false);
-	assert.equal(reopensChildSession({ resume: false, selectedBackend: "tmux" }), false);
+	for (const backend of ["sdk", "durable"] as const) {
+		const res = planTaskLaunch({
+			...base,
+			backend,
+			intent: { kind: "reopen-terminal", id, sessionName: "task-t-resume-1", sessionFile },
+		});
+		assert.equal(res.ok, true);
+		if (res.ok) {
+			assert.equal(res.value.mode, "fresh");
+			assert.equal("prompt" in res.value && res.value.prompt, firstLaunchPrompt);
+		}
+	}
+	{
+		const res = planTaskLaunch({
+			...base,
+			backend: "tmux",
+			intent: { kind: "fresh", id, sessionName: "task-t-resume-1" },
+		});
+		assert.equal(res.ok, true);
+		if (res.ok) {
+			assert.equal(res.value.mode, "fresh");
+			assert.equal("prompt" in res.value && res.value.prompt, firstLaunchPrompt);
+		}
+	}
 });

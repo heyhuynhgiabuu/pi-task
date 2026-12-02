@@ -33,13 +33,15 @@ export { createTaskFastModeStream, registerTaskFastModeBridge } from "./fast-mod
 export type { TaskToolParameters } from "./tool/schema.js";
 import {
   DurableStateError,
-  normalizeConversationId,
   markComparisonGroupDelivered,
   markComparisonGroupPartiallyDelivered,
   readRegistry,
   readTaskSessionHistory,
   readTaskSessionsRegistry,
 } from "./conversation.js";
+import { createTaskId, parseConversationSlug } from "./domain/identity.js";
+import { planTaskLaunch, type ResumeIntent } from "./domain/launch-plan.js";
+import { assertNever } from "./domain/result.js";
 import {
   buildPiArgs,
   buildTaskToolDescription,
@@ -77,8 +79,6 @@ import {
   executeComparisonTask,
   materializeTaskExecution,
   prepareTaskExecution,
-  reopensChildSession,
-  durableConversationRejection,
   resolveConversationResume,
   resolveTaskResume,
   createComparisonSettledHandler,
@@ -109,11 +109,14 @@ import {
   probePaneAsync,
 } from "./subagent/tmux.js";
 import {
+  buildTaskFollowUpPrompt,
+  buildTaskPrompt,
   createTaskCompleteRenderer,
   renderCall,
   renderResult,
   taskParametersSchema,
 } from "./tool/index.js";
+import { taskRejectionToToolResult } from "./tool/rejection.js";
 import {
   taskResultOutputSchema,
   withTaskStructuredContent,
@@ -123,7 +126,6 @@ import type {
   BackgroundTask,
   ChildBuiltinCommand,
   ChildBuiltinCommandResult,
-  ExecutionBackend,
 } from "./types.js";
 import { startIntentHash } from "./task-intent.js";
 import {
@@ -925,11 +927,7 @@ export default function (pi: ExtensionAPI) {
       const parsedTaskParams = parseTaskStartRequest(params);
       if (!parsedTaskParams) {
         const reason = taskStartRequestError(params) ?? "expected a start/resume request";
-        return {
-          content: [{ type: "text" as const, text: `Invalid task request: ${reason}.` }],
-          details: { phase: "failed" as const, error: "invalid_task_request", reason },
-          isError: true,
-        };
+        return taskRejectionToToolResult({ code: "invalid_task_request", reason });
       }
 
       let taskParams = parsedTaskParams;
@@ -961,52 +959,31 @@ export default function (pi: ExtensionAPI) {
       }
       const preflight = resolveTaskAgentPreflight(agents, taskParams.agent_type);
       if (!preflight.ok) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: preflight.result.text,
-            },
-          ],
-          details: {
-            phase: "failed" as const,
-            error: preflight.result.error,
-          },
-          isError: true,
-        };
+        return taskRejectionToToolResult({
+          code: "agent_preflight",
+          error: preflight.result.error,
+          text: preflight.result.text,
+        });
       }
       const agent = resolveTaskThinking(preflight.agent, taskParams.thinking);
       if (taskParams.cwd !== undefined) {
         const requestedTaskCwd = resolveTaskCwd(ctx.cwd, taskParams.cwd);
         if (requestedTaskCwd.kind === "invalid") {
-          return {
-            content: [{ type: "text" as const, text: requestedTaskCwd.message }],
-            details: { phase: "failed" as const, error: "invalid cwd" },
-            isError: true,
-          };
+          return taskRejectionToToolResult({
+            code: "invalid_cwd",
+            message: requestedTaskCwd.message,
+          });
         }
       }
       let persistedTaskCwd: string | undefined;
 
       // ── Resolve task identity: new, task resume, or conversation resume ──
-      const conversationId = normalizeConversationId(taskParams.conversation_id);
-      const taskId = normalizeConversationId(taskParams.task_id);
+      const conversationId = parseConversationSlug(taskParams.conversation_id);
+      const requestedTaskId = taskParams.task_id;
 
       if (taskParams.compare) {
-        if (taskId || conversationId) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: "Comparison mode (compare: true) does not support task_id or conversation_id resume in V1.",
-              },
-            ],
-            details: {
-              phase: "failed" as const,
-              error: "resume_unsupported_for_compare",
-            },
-            isError: true,
-          };
+        if (requestedTaskId || conversationId) {
+          return taskRejectionToToolResult({ code: "resume_unsupported_for_compare" });
         }
         const compareEffectiveTools = buildAgentToolSelection({
           tools: agent.tools,
@@ -1016,77 +993,41 @@ export default function (pi: ExtensionAPI) {
         }).tools;
         const compareAllowed = isTaskCompareAllowed(agent, compareEffectiveTools);
         if (!compareAllowed.allowed) {
-          return {
-            content: [{ type: "text" as const, text: compareAllowed.reason }],
-            details: {
-              phase: "failed" as const,
-              error: "compare_disallowed_for_agent",
-              reason: compareAllowed.reason,
-            },
-            isError: true,
-          };
+          return taskRejectionToToolResult({
+            code: "compare_disallowed_for_agent",
+            reason: compareAllowed.reason,
+          });
         }
         const modelResolution = resolveCompareModels(agent);
         if (!modelResolution.ok) {
-          return {
-            content: [{ type: "text" as const, text: modelResolution.reason }],
-            details: {
-              phase: "failed" as const,
-              error: "insufficient_models_for_compare",
-              reason: modelResolution.reason,
-            },
-            isError: true,
-          };
+          return taskRejectionToToolResult({
+            code: "insufficient_models_for_compare",
+            reason: modelResolution.reason,
+          });
         }
       }
 
       const claudeRuntime = agent.runtime === "claude";
       if (claudeRuntime) {
-        if (conversationId || taskId) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `Agent "${agent.name}" uses the Claude Code runtime, which does not support conversation_id or task_id resume. Omit both for a one-shot claude task.`,
-              },
-            ],
-            details: {
-              phase: "failed" as const,
-              error: "resume_unsupported_for_claude_runtime",
-            },
-            isError: true,
-          };
+        if (conversationId || requestedTaskId) {
+          return taskRejectionToToolResult({
+            code: "resume_unsupported_for_claude_runtime",
+            agentName: agent.name,
+          });
         }
         if (taskParams.compare) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `Comparison mode is not supported for the Claude Code runtime (agent "${agent.name}"). Pi-runtime agents are required for compare.`,
-              },
-            ],
-            details: {
-              phase: "failed" as const,
-              error: "compare_unsupported_for_claude_runtime",
-            },
-            isError: true,
-          };
+          return taskRejectionToToolResult({
+            code: "compare_unsupported_for_claude_runtime",
+            agentName: agent.name,
+          });
         }
         const requestedBackendRaw = (process.env.PI_TASK_BACKEND ?? "auto").trim().toLowerCase();
         if (requestedBackendRaw === "sdk") {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `Agent "${agent.name}" uses the Claude Code runtime, which requires the herdr or tmux backend. PI_TASK_BACKEND=sdk is not supported for claude tasks.`,
-              },
-            ],
-            details: {
-              phase: "failed" as const,
-              error: "sdk_unsupported_for_claude_runtime",
-            },
-            isError: true,
-          };
+          return taskRejectionToToolResult({
+            code: "sdk_unsupported_for_claude_runtime",
+            agentName: agent.name,
+            explicitSdkEnv: true,
+          });
         }
       }
 
@@ -1103,8 +1044,8 @@ export default function (pi: ExtensionAPI) {
 
       const admissionKey = conversationId
         ? `${piDir}\u0000conversation:${conversationId}`
-        : taskId
-          ? `${piDir}\u0000task:${taskId}`
+        : requestedTaskId
+          ? `${piDir}\u0000task:${requestedTaskId}`
           : startIntent
             ? `${piDir}\u0000intent:${startIntent}`
             : undefined;
@@ -1155,19 +1096,12 @@ export default function (pi: ExtensionAPI) {
         registeredTaskId &&
         taskParams.task_id !== registeredTaskId
       ) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `conversation_id "${conversationId}" maps to ${registeredTaskId}, not ${taskParams.task_id}. Omit task_id or use the mapped task id.`,
-            },
-          ],
-          details: {
-            phase: "failed" as const,
-            error: "conversation_id/task_id mismatch",
-          },
-          isError: true,
-        };
+        return taskRejectionToToolResult({
+          code: "conversation_task_id_mismatch",
+          conversationId: conversationId!,
+          registeredTaskId,
+          requestedTaskId: taskParams.task_id,
+        });
       }
 
       // Resolve `results_from` at admission: every referenced id must name a
@@ -1186,15 +1120,10 @@ export default function (pi: ExtensionAPI) {
       if (resultsResolution.kind === "rejected") return resultsResolution.result;
       const resultInjection = resultsResolution.injection;
 
-          let id: string;
-          let sessionName: string;
-          let resume = false;
-          let resumeBackend: ExecutionBackend | undefined;
-          let resumeSessionRef: string | undefined;
-    
-          const artifactsDir = join(piDir, "artifacts", "tasks");
-    
-          if (registeredTaskId) {
+      const artifactsDir = join(piDir, "artifacts", "tasks");
+      let intent: ResumeIntent;
+
+      if (registeredTaskId) {
         const resumeResolution = resolveConversationResume({
           conversationId: conversationId!,
           registeredTaskId,
@@ -1210,14 +1139,11 @@ export default function (pi: ExtensionAPI) {
           ...(resultInjection ? { resultInjection } : {}),
         });
         if (resumeResolution.kind === "handled") return resumeResolution.result;
-        id = resumeResolution.id;
-        sessionName = resumeResolution.sessionName;
-        resume = true;
-        resumeSessionRef = resumeResolution.resumeSessionRef;
+        intent = resumeResolution.intent;
         persistedTaskCwd = resumeResolution.persistedTaskCwd;
       } else if (taskParams.task_id) {
         const taskResumeResolution = resolveTaskResume({
-          requestedTaskId: taskParams.task_id!,
+          requestedTaskId: taskParams.task_id,
           taskParams,
           agentName: agent.name,
           piDir,
@@ -1232,17 +1158,17 @@ export default function (pi: ExtensionAPI) {
         });
         if (taskResumeResolution.kind === "handled") return taskResumeResolution.result;
         taskParams = taskResumeResolution.taskParams;
-        id = taskResumeResolution.id;
-        sessionName = taskResumeResolution.sessionName;
-        resume = taskResumeResolution.resume;
-        resumeBackend = taskResumeResolution.backend;
-        resumeSessionRef = taskResumeResolution.resumeSessionRef;
+        intent = taskResumeResolution.intent;
         persistedTaskCwd = taskResumeResolution.persistedTaskCwd;
-
-       } else {
-         id = `${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
-         sessionName = conversationId ?? `task-${id}`;
-       }
+      } else {
+        const id = createTaskId(randomUUID().slice(0, 4));
+        intent = {
+          kind: "fresh",
+          id,
+          sessionName: conversationId ?? `task-${id}`,
+          ...(conversationId !== undefined ? { conversationId } : {}),
+        };
+      }
 
       // Backend selection: PI_TASK_BACKEND env > `taskBackend` setting > auto.
       // Settings live on the extension API (pi.getSettings), not the tool ctx;
@@ -1252,16 +1178,12 @@ export default function (pi: ExtensionAPI) {
         : undefined;
       const settingsBackend = typeof settings?.taskBackend === "string" ? settings.taskBackend : undefined;
 
-      // Resolve `results_from` at admission: every referenced id must name a
-      // settled, same-owner task, or this call is refused before any backend
-      // resource exists. The resolved text becomes part of the prompt, so a
-      // durable resume of this child keeps it in context.
       const taskPreparation = await prepareTaskExecution({
         taskParams,
         agent,
         ctx,
         artifactsDir,
-        id,
+        id: intent.id,
         conversationId,
         persistedTaskCwd,
         settingsBackend,
@@ -1273,28 +1195,9 @@ export default function (pi: ExtensionAPI) {
         skillPaths,
         descText,
         isBackground,
-        promptContent: firstLaunchPrompt,
-        followUpPrompt,
+        handoff,
         sessionDir,
       } = taskPreparation;
-
-      // ── Claude Code runtime setup: pinned session id + transcript path ──
-      // The UUID is the durable identity: it is persisted on every task/
-      // registry/history record so post-restart polling can rebuild the
-      // transcript path from cwd + claudeSessionId (sessionName stays the
-      // ordinary task-<id> name).
-      const claudeSessionId = claudeRuntime ? randomUUID() : undefined;
-      const claudeSessionFile = claudeRuntime && claudeSessionId
-        ? claudeSessionFilePath(taskCwd, claudeSessionId)
-        : undefined;
-      const claudeTaskRuntime = claudeRuntime ? ("claude" as const) : undefined;
-      // Claude Code has no --append-system-prompt: the agent body is
-      // prepended to the task prompt itself.
-      const claudePrompt = claudeRuntime
-        ? agent.body
-          ? `${agent.body}\n\n---\n\n${firstLaunchPrompt}`
-          : firstLaunchPrompt
-        : undefined;
 
       // ─── Build and run the sub-agent pi process ──────────────────────────
       const backendResolution = await resolveTaskBackend({
@@ -1302,24 +1205,39 @@ export default function (pi: ExtensionAPI) {
         settingsBackend,
       });
       if (!backendResolution.ok) {
-        return {
-          content: [{ type: "text", text: backendResolution.error }],
-          details: {
-            phase: "failed" as const,
-            error: backendResolution.kind === "invalid"
-              ? "invalid backend"
-              : backendResolution.error,
-          },
-        };
+        return taskRejectionToToolResult(
+          backendResolution.kind === "invalid"
+            ? { code: "backend_invalid", message: backendResolution.error }
+            : { code: "backend_unavailable", message: backendResolution.error },
+        );
       }
       const {
         requestedBackend,
         herdrBackend,
       } = backendResolution;
-      const selectedBackend = resumeBackend ?? backendResolution.selectedBackend;
-      const promptContent = reopensChildSession({ resume, selectedBackend, resumeBackend })
-        ? followUpPrompt
-        : firstLaunchPrompt;
+      const selectedBackend =
+        intent.kind === "reopen-durable" || intent.kind === "retry-unsubmitted-durable"
+          ? "durable"
+          : backendResolution.selectedBackend;
+
+      const planResult = planTaskLaunch({
+        intent,
+        backend: selectedBackend,
+        runtime: claudeRuntime ? "claude" : "pi",
+        compare: Boolean(taskParams.compare),
+        agentName: agent.name,
+        firstLaunchPrompt: buildTaskPrompt({
+          ...handoff,
+          description: descText,
+          cwd: taskCwd,
+        }),
+        followUpPrompt: buildTaskFollowUpPrompt(handoff),
+      });
+      if (!planResult.ok) {
+        return taskRejectionToToolResult(planResult.error);
+      }
+      const plan = planResult.value;
+
       // Fast mode: agent frontmatter is the explicit setting and wins over the
       // session's `--fast` flag. Terminal children launched with `--no-extensions`
       // load pi-task's own provider bridge instead of the user's extensions, so the
@@ -1328,296 +1246,294 @@ export default function (pi: ExtensionAPI) {
       // its persisted switch (gpt-config's `fastMode`).
       const effectiveFast = resolveTaskFastMode(agent.fast, pi.getFlag("fast") === true);
       const isolatedFast = effectiveFast || gptConfigFastEnabled(settings);
-      if (claudeRuntime && selectedBackend === "sdk") {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Agent "${agent.name}" uses the Claude Code runtime, which requires an active HerdR or tmux terminal backend. Start Pi inside HerdR or tmux, or set PI_TASK_BACKEND=herdr|tmux.`,
-            },
-          ],
-          details: {
-            phase: "failed" as const,
-            error: "sdk_unsupported_for_claude_runtime",
-          },
-          isError: true,
-        };
-      }
-      if (conversationId && selectedBackend === "sdk") {
-        return durableConversationRejection(conversationId);
-      }
-      if (selectedBackend === "durable") {
-        if (claudeRuntime) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `Agent "${agent.name}" uses the Claude Code runtime, which the durable backend does not host. Use the herdr or tmux backend for claude tasks.`,
-              },
-            ],
-            details: {
-              phase: "failed" as const,
-              error: "claude unsupported on durable backend",
-            },
-            isError: true,
-          };
-        }
-        if (conversationId) return durableConversationRejection(conversationId);
-        if (taskParams.compare) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: "The durable backend does not support comparison mode. Omit compare, or use a terminal backend.",
-              },
-            ],
-            details: {
-              phase: "failed" as const,
-              error: "unsupported on durable backend",
-            },
-            isError: true,
-          };
-        }
-        return executeDurableTask({
-          id,
-          agent,
-          description: descText,
-          sessionName,
-          prompt: promptContent,
-          cwd: taskCwd,
-          ctx,
-          pi,
-          piDir,
-          artifactsDir,
-          toolCallId,
-          signal,
-          fast: isolatedFast,
-          parentExtensionToolSources,
-          isBackground,
-          timeoutMinutes:
-            taskParams.timeout_minutes ?? agent.timeoutMinutes,
-          maxRetries: agent.maxRetries,
-          notifyUser: (text) =>
-            ignoreStaleExtensionCtx(() => {
-              if (backgroundWarnCtx) warnUser(backgroundWarnCtx, text);
-              else console.error(text);
-            }),
-          backgroundTasks,
-          foregroundTasks,
-          deliveryGuard,
-          taskWidget,
-          clearTaskWidgetIfIdle,
-          ensureTaskWidget: () =>
-            ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx)),
-          enqueueDelivery: (delivery, deliveryId) =>
-            completionDeliveryQueue.enqueue(deliveryId, delivery),
-        });
-      }
-      await materializeTaskExecution({
-        piDir,
-        artifactsDir,
-        id,
-        sessionDir,
-        conversationId,
-      });
 
-      if (taskParams.compare) {
-        return executeComparisonTask({
-          agent,
-          description: descText,
-          prompt: promptContent,
-          cwd: taskCwd,
-          artifactsDir,
-          piDir,
-          ctx,
-          pi,
-          parentToolNames,
-          taskToolName,
-          skillPaths,
-          fast: effectiveFast,
-          selectedBackend,
-          terminalBackend: herdrBackend,
-          taskExtensionPath: TASK_EXTENSION_PATH,
-          workspaceGroup: taskParams.workspace_group,
-          signal,
-          onUpdate,
-          isBackground,
-          foregroundTasks,
-          backgroundTasks,
-          deliveryGuard,
-          comparisonCoordinator,
-          taskWidget,
-          clearTaskWidgetIfIdle,
-          ensureTaskWidget: () =>
-            ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx)),
-          markComparisonGroupDelivered: (taskIds) =>
-            markComparisonGroupDelivered(piDir, taskIds),
-          markComparisonGroupPartiallyDelivered: (taskIds) =>
-            markComparisonGroupPartiallyDelivered(piDir, taskIds),
-        });
-      }
-      let promptLaunch:
-        | { systemPromptPath: string; deferTaskPrompt: boolean }
-        | undefined;
-      if (selectedBackend === "herdr" && !claudeRuntime) {
-        promptLaunch = {
-          systemPromptPath: join(sessionDir, "agent-system-prompt.md"),
-          deferTaskPrompt: true,
-        };
-        await writeFile(promptLaunch.systemPromptPath, agent.body, "utf8");
-      }
-      const herdrRequiredExtension =
-        selectedBackend === "herdr" && !claudeRuntime
-          ? resolveHerdrPiIntegrationExtension()
-          : undefined;
-      const piArgs = claudeRuntime && claudeSessionId
-        ? buildClaudeArgs({
+      switch (plan.kind) {
+        case "durable":
+          return executeDurableTask({
+            id: plan.id,
             agent,
-            sessionId: claudeSessionId,
-            promptContent: claudePrompt ?? promptContent,
-            // The initial prompt is submitted via `herdr agent prompt` / the
-            // tmux command line, never as a positional argv element.
-            deferTaskPrompt: true,
-          })
-        : buildPiArgs(
-        agent,
-        sessionName,
-        sessionDir,
-        promptContent,
-        resume,
-        parentToolNames,
-        taskToolName,
-        resumeSessionRef,
-        promptLaunch,
-        skillPaths,
-        effectiveFast,
-        TASK_EXTENSION_PATH,
-        herdrRequiredExtension ? [herdrRequiredExtension] : undefined,
-      );
-      const useSdkBackend = selectedBackend === "sdk";
+            description: descText,
+            sessionName: plan.sessionName,
+            prompt: plan.mode === "reopen" ? plan.followUpPrompt : plan.prompt,
+            cwd: taskCwd,
+            ctx,
+            pi,
+            piDir,
+            artifactsDir,
+            toolCallId,
+            signal,
+            fast: isolatedFast,
+            parentExtensionToolSources,
+            isBackground,
+            timeoutMinutes:
+              taskParams.timeout_minutes ?? agent.timeoutMinutes,
+            maxRetries: agent.maxRetries,
+            notifyUser: (text) =>
+              ignoreStaleExtensionCtx(() => {
+                if (backgroundWarnCtx) warnUser(backgroundWarnCtx, text);
+                else console.error(text);
+              }),
+            backgroundTasks,
+            foregroundTasks,
+            deliveryGuard,
+            taskWidget,
+            clearTaskWidgetIfIdle,
+            ensureTaskWidget: () =>
+              ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx)),
+            enqueueDelivery: (delivery, deliveryId) =>
+              completionDeliveryQueue.enqueue(deliveryId, delivery),
+          });
 
+        case "compare":
+          await materializeTaskExecution({
+            piDir,
+            artifactsDir,
+            id: plan.id,
+            sessionDir,
+          });
+          return executeComparisonTask({
+            agent,
+            description: descText,
+            prompt: plan.prompt,
+            cwd: taskCwd,
+            artifactsDir,
+            piDir,
+            ctx,
+            pi,
+            parentToolNames,
+            taskToolName,
+            skillPaths,
+            fast: effectiveFast,
+            selectedBackend: plan.backend,
+            terminalBackend: herdrBackend,
+            taskExtensionPath: TASK_EXTENSION_PATH,
+            workspaceGroup: taskParams.workspace_group,
+            signal,
+            onUpdate,
+            isBackground,
+            foregroundTasks,
+            backgroundTasks,
+            deliveryGuard,
+            comparisonCoordinator,
+            taskWidget,
+            clearTaskWidgetIfIdle,
+            ensureTaskWidget: () =>
+              ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx)),
+            markComparisonGroupDelivered: (taskIds) =>
+              markComparisonGroupDelivered(piDir, taskIds),
+            markComparisonGroupPartiallyDelivered: (taskIds) =>
+              markComparisonGroupPartiallyDelivered(piDir, taskIds),
+          });
+
+        case "sdk": {
+          await materializeTaskExecution({
+            piDir,
+            artifactsDir,
+            id: plan.id,
+            sessionDir,
+          });
           const toolSelection = buildAgentToolSelection({
             tools: agent.tools,
             disallowedTools: agent.disallowedTools,
             parentToolNames,
             taskToolName,
           });
-      const foregroundTask: BackgroundTask | undefined = isBackground
-        ? undefined
-        : {
-            dir: artifactsDir,
-            cwd: taskCwd,
-            agentType: agent.name,
-            sessionName,
-            backend: selectedBackend,
-            runtime: claudeTaskRuntime,
-            ...(claudeRuntime ? { claudeSessionId, claudeSessionFile } : {}),
-            originalPane: null,
-            description: descText,
-            startedAt: Date.now(),
-            toolUses: 0,
-            turns: 0,
-            conversationId,
-            ...durableParentOf(sessionViewOf(ctx)),
-            recentCalls: [],
-          };
+          const foregroundTask: BackgroundTask | undefined = isBackground
+            ? undefined
+            : {
+                dir: artifactsDir,
+                cwd: taskCwd,
+                agentType: agent.name,
+                sessionName: plan.sessionName,
+                backend: "sdk",
+                originalPane: null,
+                description: descText,
+                startedAt: Date.now(),
+                toolUses: 0,
+                turns: 0,
+                ...durableParentOf(sessionViewOf(ctx)),
+                recentCalls: [],
+              };
 
-      if (foregroundTask) {
-        foregroundTasks.set(id, foregroundTask);
-        ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx));
-      }
-
-          // Prefer tmux when the parent Pi is running inside tmux so users can watch
-          // the subagent's interactive Pi TUI. Fall back to the SDK only when tmux is
-          // unavailable, or when explicitly forced with PI_TASK_BACKEND=sdk.
-          if (useSdkBackend) {
-            return executeSdkTask({
-              id,
-              piToolCallId: toolCallId,
-              agent,
-              description: descText,
-              sessionName,
-              prompt: promptContent,
-              cwd: taskCwd,
-              ctx,
-              pi,
-              piDir,
-              artifactsDir,
-              conversationId,
-              toolSelection,
-              skillPaths,
-              promptTemplatePaths: activeParentPromptPaths(
-                pi.getCommands(),
-                ctx.cwd,
-                taskCwd,
-              ),
-              fast: isolatedFast,
-              signal,
-              isBackground,
-              foregroundTask,
-              backgroundTasks,
-              foregroundTasks,
-              deliveryGuard,
-              taskWidget,
-              ensureTaskWidget: () =>
-                ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx)),
-              clearTaskWidgetIfIdle,
-              enqueueDelivery: (delivery, deliveryId) =>
-                completionDeliveryQueue.enqueue(deliveryId, delivery),
-            });
+          if (foregroundTask) {
+            foregroundTasks.set(plan.id, foregroundTask);
+            ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx));
           }
 
-      return executeTerminalTask({
-        id,
-        agentName: agent.name,
-        description: descText,
-        sessionName,
-        sessionDir,
-        artifactsDir,
-        cwd: taskCwd,
-        conversationId,
-        ...(startIntent !== undefined ? { intentHash: startIntent } : {}),
-        piDir,
-        prompt: claudePrompt ?? promptContent,
-        runtime: claudeTaskRuntime,
-        ...(claudeRuntime ? { claudeSessionId, claudeSessionFile } : {}),
-        piArgs,
-        selectedBackend,
-        requestedBackend,
-        terminalBackend: herdrBackend,
-        workspaceGroup: taskParams.workspace_group,
-        foregroundTask,
-        agentMaxTurns: () => agent.maxTurns,
-        timeoutMinutes:
-          taskParams.timeout_minutes ?? agent.timeoutMinutes,
-        maxRetries: agent.maxRetries,
-        signal,
-        onUpdate,
-        ctx,
-        pi,
-        backgroundTasks,
-        foregroundTasks,
-        deliveryGuard,
-        clearTaskWidgetIfIdle,
-        ensureTaskWidget: () =>
-          ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx)),
-      });
+          return executeSdkTask({
+            id: plan.id,
+            piToolCallId: toolCallId,
+            agent,
+            description: descText,
+            sessionName: plan.sessionName,
+            prompt: plan.prompt,
+            cwd: taskCwd,
+            ctx,
+            pi,
+            piDir,
+            artifactsDir,
+            toolSelection,
+            skillPaths,
+            promptTemplatePaths: activeParentPromptPaths(
+              pi.getCommands(),
+              ctx.cwd,
+              taskCwd,
+            ),
+            fast: isolatedFast,
+            signal,
+            isBackground,
+            foregroundTask,
+            backgroundTasks,
+            foregroundTasks,
+            deliveryGuard,
+            taskWidget,
+            ensureTaskWidget: () =>
+              ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx)),
+            clearTaskWidgetIfIdle,
+            enqueueDelivery: (delivery, deliveryId) =>
+              completionDeliveryQueue.enqueue(deliveryId, delivery),
+          });
+        }
+
+        case "terminal": {
+          await materializeTaskExecution({
+            piDir,
+            artifactsDir,
+            id: plan.id,
+            sessionDir,
+            conversationId: plan.conversationId,
+          });
+          const prompt = plan.mode === "reopen" ? plan.followUpPrompt : plan.prompt;
+          const isClaude = plan.runtime === "claude";
+          // ── Claude Code runtime setup: pinned session id + transcript path ──
+          // The UUID is the durable identity: it is persisted on every task/
+          // registry/history record so post-restart polling can rebuild the
+          // transcript path from cwd + claudeSessionId (sessionName stays the
+          // ordinary task-<id> name).
+          const claudeSessionId = isClaude ? randomUUID() : undefined;
+          const claudeSessionFile = isClaude && claudeSessionId
+            ? claudeSessionFilePath(taskCwd, claudeSessionId)
+            : undefined;
+          const claudeTaskRuntime = isClaude ? ("claude" as const) : undefined;
+          // Claude Code has no --append-system-prompt: the agent body is
+          // prepended to the task prompt itself.
+          const claudePrompt = isClaude
+            ? agent.body
+              ? `${agent.body}\n\n---\n\n${plan.prompt}`
+              : plan.prompt
+            : undefined;
+          let promptLaunch:
+            | { systemPromptPath: string; deferTaskPrompt: boolean }
+            | undefined;
+          if (plan.backend === "herdr" && !isClaude) {
+            promptLaunch = {
+              systemPromptPath: join(sessionDir, "agent-system-prompt.md"),
+              deferTaskPrompt: true,
+            };
+            await writeFile(promptLaunch.systemPromptPath, agent.body, "utf8");
+          }
+          const herdrRequiredExtension =
+            plan.backend === "herdr" && !isClaude
+              ? resolveHerdrPiIntegrationExtension()
+              : undefined;
+          const piArgs = isClaude && claudeSessionId
+            ? buildClaudeArgs({
+                agent,
+                sessionId: claudeSessionId,
+                promptContent: claudePrompt ?? prompt,
+                // The initial prompt is submitted via `herdr agent prompt` / the
+                // tmux command line, never as a positional argv element.
+                deferTaskPrompt: true,
+              })
+            : buildPiArgs(
+                agent,
+                plan.sessionName,
+                sessionDir,
+                prompt,
+                plan.mode === "reopen",
+                parentToolNames,
+                taskToolName,
+                plan.mode === "reopen" ? plan.sessionFile : undefined,
+                promptLaunch,
+                skillPaths,
+                effectiveFast,
+                TASK_EXTENSION_PATH,
+                herdrRequiredExtension ? [herdrRequiredExtension] : undefined,
+              );
+          const foregroundTask: BackgroundTask | undefined = isBackground
+            ? undefined
+            : {
+                dir: artifactsDir,
+                cwd: taskCwd,
+                agentType: agent.name,
+                sessionName: plan.sessionName,
+                backend: plan.backend,
+                runtime: claudeTaskRuntime,
+                ...(isClaude ? { claudeSessionId, claudeSessionFile } : {}),
+                originalPane: null,
+                description: descText,
+                startedAt: Date.now(),
+                toolUses: 0,
+                turns: 0,
+                conversationId: plan.conversationId,
+                ...durableParentOf(sessionViewOf(ctx)),
+                recentCalls: [],
+              };
+
+          if (foregroundTask) {
+            foregroundTasks.set(plan.id, foregroundTask);
+            ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx));
+          }
+
+          return executeTerminalTask({
+            id: plan.id,
+            agentName: agent.name,
+            description: descText,
+            sessionName: plan.sessionName,
+            sessionDir,
+            artifactsDir,
+            cwd: taskCwd,
+            conversationId: plan.conversationId,
+            ...(startIntent !== undefined ? { intentHash: startIntent } : {}),
+            piDir,
+            prompt: claudePrompt ?? prompt,
+            runtime: claudeTaskRuntime,
+            ...(isClaude ? { claudeSessionId, claudeSessionFile } : {}),
+            piArgs,
+            selectedBackend: plan.backend,
+            requestedBackend,
+            terminalBackend: herdrBackend,
+            workspaceGroup: taskParams.workspace_group,
+            foregroundTask,
+            agentMaxTurns: () => agent.maxTurns,
+            timeoutMinutes:
+              taskParams.timeout_minutes ?? agent.timeoutMinutes,
+            maxRetries: agent.maxRetries,
+            signal,
+            onUpdate,
+            ctx,
+            pi,
+            backgroundTasks,
+            foregroundTasks,
+            deliveryGuard,
+            clearTaskWidgetIfIdle,
+            ensureTaskWidget: () =>
+              ignoreStaleExtensionCtx(() => ensureTaskWidget(ctx)),
+          });
+        }
+
+        default:
+          return assertNever(plan);
+      }
       });
       } catch (error) {
         if (!(error instanceof DurableStateError)) throw error;
-        return {
-          content: [{
-            type: "text" as const,
-            text: `${error.message} Repair the durable file before retrying the task operation.`,
-          }],
-          details: {
-            phase: "failed" as const,
-            error: "durable_state_unreadable",
-            file: basename(error.file),
-            reason: error.reason,
-          },
-          isError: true,
-        };
+        return taskRejectionToToolResult({
+          code: "durable_state_unreadable",
+          message: error.message,
+          file: basename(error.file),
+          reason: error.reason,
+        });
       }
       },
         ),

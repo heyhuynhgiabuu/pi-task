@@ -7,7 +7,16 @@ import {
   readRegistry,
   repairTaskSessionRef,
 } from "../conversation.js";
+import {
+  createTaskId,
+  parseConversationSlug,
+  parseDurableConversationId,
+  parseSessionFilePath,
+  parseTaskId,
+} from "../domain/identity.js";
+import type { ResumeIntent } from "../domain/launch-plan.js";
 import { buildTaskFollowUpPrompt } from "../tool/index.js";
+import { taskRejectionToToolResult } from "../tool/rejection.js";
 import type { TaskStartRequest } from "../task-control.js";
 import type {
   BackgroundTask,
@@ -42,6 +51,7 @@ export type TaskResumeResolution =
   | {
       kind: "continue";
       taskParams: TaskStartRequest;
+      intent: ResumeIntent;
       id: string;
       sessionName: string;
       resume: boolean;
@@ -100,50 +110,73 @@ export function resolveTaskResume({
     if (entry.agentType !== agentName) {
       return {
         kind: "handled",
-        result: {
-          content: [{
-            type: "text",
-            text: `Task "${requestedTaskId}" was created by agent "${entry.agentType}" and cannot be resumed as "${agentName}". Resume it with agent_type "${entry.agentType}", or start a new task.`,
-          }],
-          details: {
-            phase: "failed",
-            error: "durable_agent_mismatch",
-            task_id: entry.id,
-            backend: "durable",
-            agent_type: entry.agentType,
-            requested_agent_type: agentName,
-          },
-          isError: true,
-        },
+        result: taskRejectionToToolResult({
+          code: "durable_agent_mismatch",
+          requestedTaskId,
+          taskId: entry.id,
+          entryAgentType: entry.agentType,
+          requestedAgentType: agentName,
+        }),
       };
     }
     if (entry.cleanupPending) {
       return {
         kind: "handled",
-        result: {
-          content: [{ type: "text", text: `Task "${requestedTaskId}" is cancelled but backend cleanup is still pending; retry after cleanup completes.` }],
-          details: { phase: "failed", error: "cleanup_pending", task_id: entry.id },
-          isError: true,
-        },
+        result: taskRejectionToToolResult({
+          code: "cleanup_pending",
+          subject: "durable_task",
+          target: requestedTaskId,
+          taskId: entry.id,
+        }),
       };
     }
     if (entry.status === "running") {
       return {
         kind: "handled",
-        result: {
-          content: [{ type: "text", text: `Task "${requestedTaskId}" is already running on the durable backend; do not start an overlapping resume. Use /task status or /task cancel.` }],
-          details: { phase: "failed", error: "durable_task_still_running", task_id: entry.id, backend: "durable" },
-          isError: true,
-        },
+        result: taskRejectionToToolResult({
+          code: "durable_task_still_running",
+          requestedTaskId,
+          taskId: entry.id,
+        }),
       };
     }
+    const id = parseTaskId(entry.id);
+    if (!id) {
+      return {
+        kind: "handled",
+        result: taskRejectionToToolResult({
+          code: "unknown_task_id",
+          requestedTaskId,
+        }),
+      };
+    }
+    const conversationSlug = parseConversationSlug(conversationId);
+    const durableConversationId = parseDurableConversationId(entry.conversationId);
+    const intent: ResumeIntent =
+      durableConversationId !== undefined
+        ? {
+            kind: "reopen-durable",
+            id,
+            sessionName: entry.sessionName,
+            durableConversationId,
+            ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
+            ...(entry.cwd !== undefined ? { persistedCwd: entry.cwd } : {}),
+          }
+        : {
+            kind: "retry-unsubmitted-durable",
+            id,
+            sessionName: entry.sessionName,
+            ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
+            ...(entry.cwd !== undefined ? { persistedCwd: entry.cwd } : {}),
+          };
     return {
       kind: "continue",
       taskParams,
-      id: entry.id,
+      intent,
+      id,
       sessionName: entry.sessionName,
       // A run that failed before submission never created a child conversation.
-      resume: entry.conversationId !== undefined,
+      resume: durableConversationId !== undefined,
       backend: "durable",
       ...(entry.cwd !== undefined ? { persistedTaskCwd: entry.cwd } : {}),
     };
@@ -156,15 +189,10 @@ export function resolveTaskResume({
   if (entry?.comparisonGroupId) {
     return {
       kind: "handled",
-      result: {
-        content: [{ type: "text", text: "Comparison tasks cannot be resumed individually." }],
-        details: {
-          phase: "failed",
-          error: "resume_unsupported_for_compare",
-          task_id: entry.id,
-        },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "resume_unsupported_for_compare",
+        taskId: entry.id,
+      }),
     };
   }
   // An unknown task_id used to start a fresh task silently, dropping the
@@ -173,23 +201,27 @@ export function resolveTaskResume({
   if (!entry && !conversationId) {
     return {
       kind: "handled",
-      result: {
-        content: [{
-          type: "text",
-          text: `Unknown task_id "${requestedTaskId}": no task with that id or session name was found in this project. Omit task_id to start a new task, or use the id from an earlier "Task ID:" line.`,
-        }],
-        details: { phase: "failed", error: "unknown_task_id", task_id: requestedTaskId },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "unknown_task_id",
+        requestedTaskId,
+      }),
     };
   }
   if (!entry) {
-    const id = `${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
+    const id = createTaskId(randomUUID().slice(0, 4));
+    const conversationSlug = parseConversationSlug(conversationId);
+    const sessionName = conversationSlug ?? `task-${id}`;
     return {
       kind: "continue",
       taskParams: { ...taskParams, task_id: undefined },
+      intent: {
+        kind: "fresh",
+        id,
+        sessionName,
+        ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
+      },
       id,
-      sessionName: conversationId ?? `task-${id}`,
+      sessionName,
       resume: false,
     };
   }
@@ -198,11 +230,12 @@ export function resolveTaskResume({
   if (entry.cleanupPending) {
     return {
       kind: "handled",
-      result: {
-        content: [{ type: "text", text: `Task "${requestedTaskId}" is cancelled but backend cleanup is still pending; retry after the resource is cleaned up.` }],
-        details: { phase: "failed", error: "cleanup_pending", task_id: entry.id },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "cleanup_pending",
+        subject: "terminal_task",
+        target: requestedTaskId,
+        taskId: entry.id,
+      }),
     };
   }
   // repairTaskSessionRef ran above: a present sessionRef implies the file exists
@@ -212,19 +245,11 @@ export function resolveTaskResume({
   if (!existsSync(entry.dir) && !entry.sessionRef) {
     return {
       kind: "handled",
-      result: {
-        content: [
-          {
-            type: "text",
-            text: `Task "${requestedTaskId}" artifact directory no longer exists: ${entry.dir}`,
-          },
-        ],
-        details: {
-          phase: "failed",
-          error: "Task artifact dir missing",
-        },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "task_artifact_dir_missing",
+        requestedTaskId,
+        dir: entry.dir,
+      }),
     };
   }
 
@@ -235,22 +260,22 @@ export function resolveTaskResume({
   if (entryStatus === "unavailable") {
     return {
       kind: "handled",
-      result: {
-        content: [{ type: "text", text: "The HerdR session for this task is temporarily unavailable. The durable task record was preserved; retry when HerdR reconnects." }],
-        details: { phase: "failed", error: "HerdR temporarily unavailable" },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "herdr_temporarily_unavailable",
+        subject: "task",
+      }),
     };
   }
   if (entryStatus === "alive") {
     if (taskParams.background === false) {
       return {
         kind: "handled",
-        result: {
-          content: [{ type: "text", text: `Task "${requestedTaskId}" is already running in the background and cannot be relaunched as foreground.` }],
-          details: { phase: "failed", error: "active task cannot run foreground", task_id: id },
-          isError: true,
-        },
+        result: taskRejectionToToolResult({
+          code: "active_task_cannot_run_foreground",
+          subject: "task",
+          reference: requestedTaskId,
+          taskId: id,
+        }),
       };
     }
     // The reattached tracker replaces any in-memory one: carry its lifetime
@@ -296,11 +321,12 @@ export function resolveTaskResume({
     if (!steerResult.ok) {
       return {
         kind: "handled",
-        result: {
-          content: [{ type: "text", text: `Task "${requestedTaskId}" was restored, but the follow-up prompt could not be delivered (${steerResult.reason}).` }],
-          details: { phase: "failed", error: `resume steering failed: ${steerResult.reason}` },
-          isError: true,
-        },
+        result: taskRejectionToToolResult({
+          code: "resume_steering_failed",
+          subject: "task",
+          reference: requestedTaskId,
+          reason: steerResult.reason,
+        }),
       };
     }
 
@@ -329,32 +355,34 @@ export function resolveTaskResume({
     };
   }
 
-  if (!resumeSessionRef) {
+  const parsedTaskId = parseTaskId(id);
+  const sessionFile = parseSessionFilePath(resumeSessionRef);
+  if (!parsedTaskId || !sessionFile) {
     return {
       kind: "handled",
-      result: {
-        content: [
-          {
-            type: "text",
-            text: `Task "${requestedTaskId}" was found, but its session JSONL file could not be resolved. Cannot resume without a --session file path.`,
-          },
-        ],
-        details: {
-          phase: "failed",
-          error: "Task session file missing",
-        },
-        isError: true,
-      },
+      result: taskRejectionToToolResult({
+        code: "task_session_file_missing",
+        requestedTaskId,
+      }),
     };
   }
 
+  const conversationSlug = parseConversationSlug(conversationId);
   return {
     kind: "continue",
     taskParams,
-    id,
+    intent: {
+      kind: "reopen-terminal",
+      id: parsedTaskId,
+      sessionName,
+      sessionFile,
+      ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
+      ...(persistedTaskCwd !== undefined ? { persistedCwd: persistedTaskCwd } : {}),
+    },
+    id: parsedTaskId,
     sessionName,
     resume: true,
-    resumeSessionRef,
+    resumeSessionRef: sessionFile,
     persistedTaskCwd,
   };
 }

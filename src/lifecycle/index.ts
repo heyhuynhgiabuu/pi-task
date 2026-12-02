@@ -55,10 +55,8 @@ export type { TerminalExecutionOptions } from "./terminal-execution.js";
 export { executeComparisonTask } from "./comparison-execution.js";
 export type { ComparisonExecutionOptions } from "./comparison-execution.js";
 export {
-  durableConversationRejection,
   materializeTaskExecution,
   prepareTaskExecution,
-  reopensChildSession,
 } from "./task-preparation.js";
 export type {
   TaskMaterializationOptions,

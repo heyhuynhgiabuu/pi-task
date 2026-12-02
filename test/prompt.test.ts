@@ -1086,6 +1086,15 @@ if (process.platform !== "win32") {
   }
 }
 
+/** Poll `done` every 250 ms; on timeout throw with `why()` (includes the log tail). */
+async function waitForCondition(done: () => boolean, why: () => string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!done()) {
+    if (Date.now() >= deadline) throw new Error(why());
+    await sleep(250);
+  }
+}
+
 if (process.platform !== "win32") {
   const t = "live resume reattach keeps enforcing the agent turn limit";
   const root = mkdtempSync(join(tmpdir(), "pi-task-resume-turns-"));
@@ -1105,12 +1114,16 @@ if (process.platform !== "win32") {
     const binDir = join(root, "bin");
     mkdirSync(binDir);
     const tmuxLog = join(root, "tmux-args.log");
+    // Every targeted `display-message -t` (pane probe) is appended here. The
+    // polling tick probes the pane AFTER its turn-limit check, so a new line
+    // proves a tick has evaluated the limit.
+    const probeLog = join(root, "tmux-probes.log");
     const tmux = join(binDir, "tmux");
     // paste-buffer args carry no message text: the wrap-up prompt travels
     // through `load-buffer` stdin, so capture stdin into the log.
     writeFileSync(
       tmux,
-      `#!/bin/sh\ncase "$1" in\n  -V) printf '%s\\\\n' 'tmux 3.4' ;;\n  load-buffer) cat >> '${tmuxLog}' ;;\n  display-message) case "$*" in *pane_width*) printf '%s\\\\n' '120 40' ;; *) printf '%s\\\\n' '%pane-1' ;; esac ;;\n  split-window) printf '%s\\\\n' '%pane-1' ;;\n  *) exit 0 ;;\nesac\n`,
+      `#!/bin/sh\ncase "$1" in\n  -V) printf '%s\\\\n' 'tmux 3.4' ;;\n  load-buffer) cat >> '${tmuxLog}' ;;\n  display-message) case "$*" in *' -t '*) echo p >> '${probeLog}' ;; esac; case "$*" in *pane_width*) printf '%s\\\\n' '120 40' ;; *) printf '%s\\\\n' '%pane-1' ;; esac ;;\n  split-window) printf '%s\\\\n' '%pane-1' ;;\n  *) exit 0 ;;\nesac\n`,
     );
     chmodSync(tmux, 0o755);
     process.env.PATH = `${binDir}:${originalPath ?? ""}`;
@@ -1182,7 +1195,17 @@ if (process.platform !== "win32") {
     assert.equal(resumeOne.isError, undefined, t + " conversation resume");
     assert.equal(resumeOne.details?.task_id, id, t + " reattached to the same task");
 
-    await sleep(14000); // BACKGROUND_CHECK_MS tick + COUNT_POLL_MS recount
+    // Absence check: it is only meaningful once the child's turn count was
+    // recounted (COUNT_POLL_MS) and a background tick (BACKGROUND_CHECK_MS)
+    // ran after that. Wait COUNT_POLL_MS + margin from the resume (a lower
+    // bound, never a race), then for a tick probe that lands afterwards.
+    const countProbes = () => (existsSync(probeLog) ? readFileSync(probeLog, "utf8").split("\n").filter(Boolean).length : 0);
+    await sleep(4000);
+    const probesBefore = countProbes();
+    await waitForCondition(
+      () => countProbes() > probesBefore,
+      () => `no background tick probed the pane within 30s of the recount (probes: ${countProbes()})`,
+    );
 
     let log = readFileSync(tmuxLog, "utf8");
     assert.equal(
@@ -1193,7 +1216,11 @@ if (process.platform !== "win32") {
 
     // One new completed turn reaches the 1-turn limit of this request.
     appendFileSync(sessionFile, assistantTurn("turn two"));
-    await sleep(14000);
+    const softLimitCount = () => (existsSync(tmuxLog) ? (readFileSync(tmuxLog, "utf8").match(/turn soft limit/g) ?? []).length : 0);
+    await waitForCondition(
+      () => softLimitCount() >= 1,
+      () => `no wrap-up steer within 30s (steer log: ${existsSync(tmuxLog) ? readFileSync(tmuxLog, "utf8").slice(-400) : "<none>"})`,
+    );
 
     log = readFileSync(tmuxLog, "utf8");
     const steerOne = (log.match(/turn soft limit/g) ?? []).length;
@@ -1211,7 +1238,10 @@ if (process.platform !== "win32") {
 
     // The follow-up renewed the budget: one new turn is needed again.
     appendFileSync(sessionFile, assistantTurn("turn three"));
-    await sleep(14000);
+    await waitForCondition(
+      () => softLimitCount() >= steerOne + 1,
+      () => `no second wrap-up steer within 30s (steers: ${steerOne} -> ${softLimitCount()}; steer log: ${readFileSync(tmuxLog, "utf8").slice(-400)})`,
+    );
 
     log = readFileSync(tmuxLog, "utf8");
     const steerTwo = (log.match(/turn soft limit/g) ?? []).length;

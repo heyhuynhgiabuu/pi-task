@@ -15,7 +15,6 @@ import {
   parseTaskId,
 } from "../domain/identity.js";
 import type { ResumeIntent } from "../domain/launch-plan.js";
-import { buildTaskFollowUpPrompt } from "../tool/index.js";
 import { taskRejectionToToolResult } from "../tool/rejection.js";
 import type { TaskStartRequest } from "../task-control.js";
 import type {
@@ -24,16 +23,8 @@ import type {
   RegistryEntry,
   TaskSessionHistoryEntry,
 } from "../types.js";
-import { sessionViewOf } from "../panel/delivery.js";
 import type { DeliveryGuard } from "../panel/delivery.js";
-import { durableParentOf, transferTaskOwnership } from "./ownership.js";
-import { steerRunningBackgroundTask } from "../subagent/steer.js";
-import {
-  carriedTrackerState,
-  grantFollowUpBudget,
-  snapshotPiTurns,
-} from "./turn-budget.js";
-import { restoredRetryState } from "./retry.js";
+import { reattachAndSteerLiveTask } from "./live-reattach.js";
 
 export interface TaskResumeResult {
   content: [{ type: "text"; text: string }];
@@ -267,91 +258,31 @@ export function resolveTaskResume({
     };
   }
   if (entryStatus === "alive") {
-    if (taskParams.background === false) {
-      return {
-        kind: "handled",
-        result: taskRejectionToToolResult({
-          code: "active_task_cannot_run_foreground",
-          subject: "task",
-          reference: requestedTaskId,
-          taskId: id,
-        }),
-      };
-    }
-    // The reattached tracker replaces any in-memory one: carry its lifetime
-    // counters and request budget through, so a failed follow-up changes
-    // nothing. The lifetime turn count is snapshotted BEFORE the synchronous
-    // steer so the child's reaction to the follow-up is never baselined.
-    const prior = backgroundTasks.get(id);
-    const turnSnapshot = snapshotPiTurns(artifactsDir, id, sessionName);
-    const bgtask: BackgroundTask = {
-      dir: artifactsDir,
-      cwd: entry.cwd,
-      agentType: entry.agentType,
+    const reattached = reattachAndSteerLiveTask({
+      subject: "task",
+      reference: requestedTaskId,
+      id,
       sessionName,
-      paneId: entry.handle?.resourceId ?? entry.paneId,
-      handle: entry.handle,
-      backend: entry.handle?.backend ?? "tmux",
-      originalPane: null,
-      description: taskParams.description || entry.description,
-      startedAt: entry.startedAt,
-      maxTurns: entry.maxTurns,
-      conversationId: entry.conversationId,
-      ...durableParentOf(sessionViewOf(ctx)),
-      ...carriedTrackerState(prior, registryEntry),
-      // Keep the task's own ceiling and retry allowance across a reattach:
-      // they are properties of the task, not of the interaction. The rebuilt
-      // tracker has no relaunch closure, so it still never retries this
-      // process (documented restored-task scope).
-      ...(registryEntry ? restoredRetryState(registryEntry) : {}),
-    };
-    backgroundTasks.set(id, bgtask);
-    deliveryGuard.track(id, sessionViewOf(ctx));
-    transferTaskOwnership(extensionPiDir, registryEntry, sessionViewOf(ctx));
-    const steerResult = steerRunningBackgroundTask(
-      bgtask.paneId,
-      buildTaskFollowUpPrompt({
-        prompt: taskParams.prompt,
-        parentContext: taskParams.parent_context,
-        proposedChanges: taskParams.proposed_changes,
-        ...(resultInjection ? { results: resultInjection } : {}),
-      }),
-      bgtask.handle,
-    );
-    if (!steerResult.ok) {
-      return {
-        kind: "handled",
-        result: taskRejectionToToolResult({
-          code: "resume_steering_failed",
-          subject: "task",
-          reference: requestedTaskId,
-          reason: steerResult.reason,
-        }),
-      };
-    }
-
-    // The follow-up is delivered: it is a new explicit request, so renew the
-    // soft turn budget (never on a failed steer). Persistence is best-effort.
-    grantFollowUpBudget(extensionPiDir, id, bgtask, turnSnapshot);
-
+      entry,
+      registryEntry,
+      trackerConversationId: entry.conversationId,
+      resultAgentType: entry.agentType,
+      resultDescription: taskParams.description || entry.description,
+      resultConversationId: entry.conversationId ?? conversationId,
+      successText: `Resumed task "${requestedTaskId}" and delivered the follow-up prompt. The subagent is still running in background; avoid relaunching overlapping work. The result is durable and will be delivered when it finishes; ask the user to run /task status <id> if you need a snapshot.`,
+      taskParams,
+      artifactsDir,
+      extensionPiDir,
+      ctx,
+      backgroundTasks,
+      deliveryGuard,
+      resultInjection,
+    });
     return {
       kind: "handled",
-      result: {
-        content: [
-          {
-            type: "text",
-            text: `Resumed task "${requestedTaskId}" and delivered the follow-up prompt. The subagent is still running in background; avoid relaunching overlapping work. The result is durable and will be delivered when it finishes; ask the user to run /task status <id> if you need a snapshot.`,
-          },
-        ],
-        details: {
-          task_id: id,
-          agent_type: entry.agentType,
-          description: taskParams.description || entry.description,
-          conversation_id: entry.conversationId ?? conversationId,
-          tmux_session: sessionName,
-          background: true,
-        },
-      },
+      result: reattached.ok
+        ? reattached.value
+        : taskRejectionToToolResult(reattached.error),
     };
   }
 

@@ -42,6 +42,11 @@ export { executeComparisonTerminalBackground } from "./comparison-terminal-backg
 export type { ComparisonTerminalBackgroundOptions } from "./comparison-terminal-background.js";
 export { launchComparisonTerminalTasks } from "./comparison-terminal-launch.js";
 export type { ComparisonTerminalLaunchOptions, ComparisonTerminalLaunchSibling } from "./comparison-terminal-launch.js";
+export {
+  reattachAndSteerLiveTask,
+  type LiveReattachOptions,
+  type LiveReattachToolResult,
+} from "./live-reattach.js";
 export { resolveConversationResume } from "./conversation-resume.js";
 export type {
   ConversationResumeOptions,

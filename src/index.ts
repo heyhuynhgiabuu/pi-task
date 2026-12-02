@@ -40,7 +40,12 @@ import {
   readTaskSessionsRegistry,
 } from "./conversation.js";
 import { createTaskId, parseConversationSlug } from "./domain/identity.js";
-import { planTaskLaunch, type ResumeIntent } from "./domain/launch-plan.js";
+import {
+  persistedCwdOfIntent,
+  planTaskLaunch,
+  selectLaunchBackend,
+  type ResumeIntent,
+} from "./domain/launch-plan.js";
 import { assertNever } from "./domain/result.js";
 import {
   buildPiArgs,
@@ -975,8 +980,6 @@ export default function (pi: ExtensionAPI) {
           });
         }
       }
-      let persistedTaskCwd: string | undefined;
-
       // ── Resolve task identity: new, task resume, or conversation resume ──
       const conversationId = parseConversationSlug(taskParams.conversation_id);
       const requestedTaskId = taskParams.task_id;
@@ -1140,7 +1143,6 @@ export default function (pi: ExtensionAPI) {
         });
         if (resumeResolution.kind === "handled") return resumeResolution.result;
         intent = resumeResolution.intent;
-        persistedTaskCwd = resumeResolution.persistedTaskCwd;
       } else if (taskParams.task_id) {
         const taskResumeResolution = resolveTaskResume({
           requestedTaskId: taskParams.task_id,
@@ -1159,7 +1161,6 @@ export default function (pi: ExtensionAPI) {
         if (taskResumeResolution.kind === "handled") return taskResumeResolution.result;
         taskParams = taskResumeResolution.taskParams;
         intent = taskResumeResolution.intent;
-        persistedTaskCwd = taskResumeResolution.persistedTaskCwd;
       } else {
         const id = createTaskId(randomUUID().slice(0, 4));
         intent = {
@@ -1185,7 +1186,7 @@ export default function (pi: ExtensionAPI) {
         artifactsDir,
         id: intent.id,
         conversationId,
-        persistedTaskCwd,
+        persistedTaskCwd: persistedCwdOfIntent(intent),
         settingsBackend,
         ...(resultInjection ? { resultInjection } : {}),
       });
@@ -1215,10 +1216,10 @@ export default function (pi: ExtensionAPI) {
         requestedBackend,
         herdrBackend,
       } = backendResolution;
-      const selectedBackend =
-        intent.kind === "reopen-durable" || intent.kind === "retry-unsubmitted-durable"
-          ? "durable"
-          : backendResolution.selectedBackend;
+      const selectedBackend = selectLaunchBackend(
+        intent,
+        backendResolution.selectedBackend,
+      );
 
       const planResult = planTaskLaunch({
         intent,

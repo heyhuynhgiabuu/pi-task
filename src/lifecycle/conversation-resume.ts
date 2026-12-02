@@ -35,7 +35,6 @@ export type ConversationResumeResolution =
   | {
       kind: "continue";
       intent: Extract<ResumeIntent, { kind: "reopen-terminal" }>;
-      persistedTaskCwd?: string;
     }
   | { kind: "handled"; result: ConversationResumeResult };
 
@@ -236,6 +235,5 @@ export function resolveConversationResume({
       ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
       ...(persistedTaskCwd !== undefined ? { persistedCwd: persistedTaskCwd } : {}),
     },
-    persistedTaskCwd,
   };
 }

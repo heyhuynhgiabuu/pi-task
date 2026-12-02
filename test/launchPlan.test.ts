@@ -12,7 +12,9 @@ import {
   parseTaskId,
 } from "../src/domain/identity.js";
 import {
+  persistedCwdOfIntent,
   planTaskLaunch,
+  selectLaunchBackend,
   type LaunchPlan,
   type ResumeIntent,
 } from "../src/domain/launch-plan.js";
@@ -285,6 +287,18 @@ test("LaunchPlan type-level invariants prohibit sdk reopen and fresh followUpPro
   };
   assert.ok(invalidSdkReopen);
 
+  const invalidSdkFollowUp: LaunchPlan = {
+    kind: "sdk",
+    mode: "fresh",
+    id: TASK_ID,
+    sessionName: "task-t-matrix-1",
+    runtime: "pi",
+    prompt: FIRST_LAUNCH_PROMPT,
+    // @ts-expect-error sdk fresh plan cannot carry followUpPrompt
+    followUpPrompt: FOLLOW_UP_PROMPT,
+  };
+  assert.ok(invalidSdkFollowUp);
+
   const invalidDurableFreshFollowUp: LaunchPlan = {
     kind: "durable",
     mode: "fresh",
@@ -542,6 +556,27 @@ test("taskRejectionToToolResult preserves exact tool error payloads", () => {
       assert.equal(result.details[k], v, `${item.rejection.code}.${k}`);
     }
   }
+});
+
+test("selectLaunchBackend and persistedCwdOfIntent handle every ResumeIntent variant", () => {
+  assert.equal(selectLaunchBackend(makeIntent("fresh"), "tmux"), "tmux");
+  assert.equal(selectLaunchBackend(makeIntent("reopen-terminal"), "herdr"), "herdr");
+  assert.equal(selectLaunchBackend(makeIntent("reopen-durable"), "sdk"), "durable");
+  assert.equal(selectLaunchBackend(makeIntent("retry-unsubmitted-durable"), "tmux"), "durable");
+
+  assert.equal(persistedCwdOfIntent(makeIntent("fresh")), undefined);
+  assert.equal(
+    persistedCwdOfIntent({ ...makeIntent("reopen-terminal"), persistedCwd: "/work/a" } as ResumeIntent),
+    "/work/a",
+  );
+  assert.equal(
+    persistedCwdOfIntent({ ...makeIntent("reopen-durable"), persistedCwd: "/work/b" } as ResumeIntent),
+    "/work/b",
+  );
+  assert.equal(
+    persistedCwdOfIntent({ ...makeIntent("retry-unsubmitted-durable"), persistedCwd: "/work/c" } as ResumeIntent),
+    "/work/c",
+  );
 });
 
 test("resolveTaskResume and resolveConversationResume produce typed ResumeIntent variants", () => {

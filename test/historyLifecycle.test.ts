@@ -22,6 +22,8 @@ import {
   type TaskRecord,
 } from "../src/domain/lifecycle.js";
 import { resolveTaskTimeoutMs } from "../src/helpers.js";
+import { lostCompletionNotice } from "../src/lifecycle/completion.js";
+import { MAX_FAILOVER_REASON_CHARS } from "../src/model-failover.js";
 import { resolveTaskResume } from "../src/lifecycle/task-resume.js";
 import { DeliveryGuard } from "../src/panel/delivery.js";
 import { readDurableTaskHistoryTranscript, runDurableTask } from "../src/subagent/durable.js";
@@ -996,6 +998,67 @@ test("failoverTrail codec rejects invalid arrays and malformed elements without 
     failoverTrail: [{ model: "faux/primary", reason: "rate limit" }],
   });
   assert.equal(valid.ok, true);
+});
+
+test("failoverTrail decode caps over-long reasons; in-cap rows stay stable and reach the replayed notice bounded", () => {
+  const within = "w".repeat(MAX_FAILOVER_REASON_CHARS);
+  const overCap = "x".repeat(MAX_FAILOVER_REASON_CHARS + 300);
+  const row = (reason: string) => ({
+    id: "t-cap-trail",
+    status: "done",
+    background: true,
+    failoverTrail: [{ model: "faux/primary", reason }],
+  });
+
+  // A row the writer could have produced round-trips untouched.
+  const stable = decodeTaskRecord(row(within));
+  assert.equal(stable.ok, true);
+  if (stable.ok) {
+    assert.deepEqual(encodeTaskRecord(stable.value).failoverTrail, [
+      { model: "faux/primary", reason: within },
+    ]);
+  }
+
+  // The one deliberate exception: a foreign over-cap row is truncated on read,
+  // so encode(decode(row)) differs from the stored row for it alone.
+  const capped = decodeTaskRecord(row(overCap));
+  assert.equal(capped.ok, true);
+  if (capped.ok) {
+    const reason = encodeTaskRecord(capped.value).failoverTrail?.[0]?.reason ?? "";
+    assert.equal(reason.length, MAX_FAILOVER_REASON_CHARS);
+    assert.ok(reason.endsWith("…"));
+    assert.equal(reason, `${"x".repeat(MAX_FAILOVER_REASON_CHARS - 1)}…`);
+  }
+
+  // Through the real read seam the replayed notice never carries the full text.
+  withTempPiDir((piDir) => {
+    writeFileSync(
+      join(piDir, "task-session-history.json"),
+      JSON.stringify([
+        {
+          id: "t-cap-trail",
+          agentType: "general",
+          description: "cap",
+          sessionName: "task-t-cap-trail",
+          startedAt: 100,
+          piDir,
+          dir: join(piDir, "artifacts"),
+          status: "done",
+          background: true,
+          completedAt: 200,
+          model: "faux/fallback",
+          failoverTrail: [{ model: "faux/primary", reason: overCap }],
+        },
+      ]),
+      "utf-8",
+    );
+    const finished = readTaskSessionHistory(piDir).find((entry) => entry.id === "t-cap-trail");
+    assert.ok(finished, "the row must decode");
+    const notice = lostCompletionNotice(finished as Parameters<typeof lostCompletionNotice>[0]);
+    assert.match(notice.content, /Finished on fallback model faux\/fallback/);
+    assert.ok(!notice.content.includes(overCap), "over-cap reason must not be replayed in full");
+    assert.ok(notice.content.includes(`${"x".repeat(MAX_FAILOVER_REASON_CHARS - 1)}…`));
+  });
 });
 
 test("named clearing resets failoverTrail while undefined preserves persisted trail and model", () => {

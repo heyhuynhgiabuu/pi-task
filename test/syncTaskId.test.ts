@@ -9,7 +9,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { executeTerminalForegroundTask } from "../src/lifecycle/terminal-foreground.js";
 import { executeSdkTask } from "../src/lifecycle/sdk-execution.js";
-import { DurableStateError, readTaskSessionHistory } from "../src/conversation.js";
+import {
+  DurableStateError,
+  readTaskSessionHistory,
+  upsertTaskSessionHistory,
+} from "../src/conversation.js";
+import { completeTask, lostCompletionNotice } from "../src/lifecycle/completion.js";
+import { registerBackgroundTask } from "../src/lifecycle/background-registration.js";
+import type { BackgroundTask, TaskSessionHistoryEntry } from "../src/types.js";
 import type { TerminalBackend } from "../src/subagent/terminalBackend.js";
 
 const FAKE_HERDR_BACKEND = {
@@ -538,6 +545,202 @@ test("SDK failover history write failure is best-effort and does not fail the ta
     assert.match(resultContent(result), /Survived history error/);
   } finally {
     console.error = originalError;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function seedDoneSdkRowWithTrail(piDir: string, artifactsDir: string, id: string) {
+  upsertTaskSessionHistory(piDir, {
+    id,
+    agentType: "explore",
+    description: "Sync probe",
+    sessionName: `task-${id}`,
+    startedAt: 1_000,
+    piDir,
+    dir: artifactsDir,
+    backend: "sdk",
+    status: "done",
+    background: true,
+    completedAt: 2_000,
+    primaryModel: "p/primary",
+    model: "p/fallback",
+    failoverTrail: [{ model: "p/primary", reason: "HTTP 429" }],
+  });
+}
+
+function assertNoFailoverFields(row: TaskSessionHistoryEntry | undefined, label: string) {
+  assert.ok(row, `${label}: row exists`);
+  assert.equal(row.failoverTrail, undefined, `${label}: failoverTrail`);
+  assert.equal(row.model, undefined, `${label}: model`);
+  assert.equal(row.primaryModel, undefined, `${label}: primaryModel`);
+}
+
+test("reopening a done SDK row with a failover trail on a terminal foreground backend carries no trail", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-terminal-reopen-fg-"));
+  try {
+    const piDir = join(root, ".pi");
+    const artifactsDir = join(piDir, "artifacts", "tasks");
+    const id = "terminal-reopen-fg";
+    seedDoneSdkRowWithTrail(piDir, artifactsDir, id);
+    const { sessionName, sessionDir, options } = terminalForegroundFixture(
+      root,
+      piDir,
+      artifactsDir,
+      id,
+    );
+    const pending = executeTerminalForegroundTask(options);
+    const rowOf = () => readTaskSessionHistory(piDir).find((entry) => entry.id === id);
+    for (let waited = 0; waited < 2_000 && rowOf()?.status !== "running"; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const midRun = rowOf();
+    // A late writer re-adding failover fields mid-run must not survive settle.
+    seedDoneSdkRowWithTrail(piDir, artifactsDir, id);
+    upsertTaskSessionHistory(piDir, { ...rowOf()!, status: "running" });
+    // Let the run settle even if an assertion below fails, so a regression
+    // reports a failure instead of hanging on the completion wait.
+    writeFileSync(
+      join(sessionDir, `${sessionName}.jsonl`),
+      [
+        JSON.stringify({ type: "session_info", name: sessionName }),
+        JSON.stringify({
+          type: "message",
+          timestamp: new Date().toISOString(),
+          message: {
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text: "Status: success\n\nReopened." }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    await pending;
+    assert.equal(midRun?.status, "running");
+    assertNoFailoverFields(midRun, "mid-run");
+    const settled = rowOf();
+    assert.equal(settled?.status, "done");
+    assertNoFailoverFields(settled, "settled");
+    const notice = lostCompletionNotice({ ...settled!, background: true } as never);
+    assert.ok(!notice.content.includes("fallback model"), "no fallback notice for a run that never failed over");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reopening a done SDK row with a failover trail on a terminal background backend carries no trail", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-terminal-reopen-bg-"));
+  try {
+    const piDir = join(root, ".pi");
+    const artifactsDir = join(piDir, "artifacts", "tasks");
+    mkdirSync(artifactsDir, { recursive: true });
+    const id = "terminal-reopen-bg";
+    seedDoneSdkRowWithTrail(piDir, artifactsDir, id);
+    const task: BackgroundTask = {
+      dir: artifactsDir,
+      cwd: root,
+      agentType: "explore",
+      sessionName: `task-${id}`,
+      originalPane: null,
+      description: "Sync probe",
+      startedAt: 3_000,
+      toolUses: 0,
+      turns: 0,
+      backend: "tmux",
+    } as BackgroundTask;
+    const rowOf = () => readTaskSessionHistory(piDir).find((entry) => entry.id === id);
+    registerBackgroundTask({
+      id,
+      task,
+      piDir,
+      pi: { appendEntry: () => {} } as never,
+      backgroundTasks: new Map(),
+      trackDelivery: () => {},
+      ensureTaskWidget: () => {},
+    });
+    assert.equal(rowOf()?.status, "running");
+    assertNoFailoverFields(rowOf(), "after registration");
+
+    completeTask({
+      pi: { sendMessage: () => {} } as never,
+      id,
+      task,
+      content: "<status>success</status>\n<summary>Reopened.</summary>",
+      phase: "done",
+      piDir,
+    });
+    const settled = rowOf();
+    assert.equal(settled?.status, "done");
+    assertNoFailoverFields(settled, "settled");
+    const notice = lostCompletionNotice({ ...settled!, background: true } as never);
+    assert.ok(!notice.content.includes("fallback model"));
+
+    // Settle must also clear failover fields on its own (done and failed).
+    for (const phase of ["done", "failed"] as const) {
+      const settleId = `terminal-settle-${phase}`;
+      seedDoneSdkRowWithTrail(piDir, artifactsDir, settleId);
+      completeTask({
+        pi: { sendMessage: () => {} } as never,
+        id: settleId,
+        task: { ...task, sessionName: `task-${settleId}`, startedAt: 4_000 },
+        content: `<status>${phase === "done" ? "success" : "failure"}</status>`,
+        phase,
+        piDir,
+      });
+      const row = readTaskSessionHistory(piDir).find((entry) => entry.id === settleId);
+      assert.equal(row?.status, phase);
+      assertNoFailoverFields(row, `direct completeTask ${phase}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SDK background and foreground launches clear a stale trail before the run starts (mid-run row)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-sdk-launch-clear-"));
+  try {
+    const piDir = join(root, ".pi");
+    const artifactsDir = join(piDir, "artifacts", "tasks");
+    mkdirSync(artifactsDir, { recursive: true });
+    const rowOf = (id: string) => readTaskSessionHistory(piDir).find((entry) => entry.id === id);
+
+    // Foreground (sdk-execution.ts launch write).
+    const fgId = "sdk-launch-clear-fg";
+    seedDoneSdkRowWithTrail(piDir, artifactsDir, fgId);
+    let fgMid: TaskSessionHistoryEntry | undefined;
+    const fgOptions = sdkTaskOptions(root, piDir, artifactsDir, fgId);
+    await executeSdkTask({
+      ...fgOptions,
+      runSubagent: async () => {
+        fgMid = rowOf(fgId);
+        return { output: "Status: success\nok" };
+      },
+    } as never);
+    assert.equal(fgMid?.status, "running");
+    assert.equal(fgMid?.failoverTrail, undefined, "foreground launch clears the stale trail");
+
+    // Background (sdkBackground.ts launch write).
+    const bgId = "sdk-launch-clear-bg";
+    seedDoneSdkRowWithTrail(piDir, artifactsDir, bgId);
+    let bgMid: TaskSessionHistoryEntry | undefined;
+    const bgSent: unknown[] = [];
+    const bgOptions = sdkTaskOptions(root, piDir, artifactsDir, bgId);
+    await executeSdkTask({
+      ...bgOptions,
+      isBackground: true,
+      foregroundTask: undefined,
+      pi: { sendMessage: (m: unknown) => bgSent.push(m), getFlag: () => undefined } as never,
+      enqueueDelivery: (delivery: () => void) => delivery(),
+      runSubagent: async () => {
+        bgMid = rowOf(bgId);
+        return { output: "Status: success\nok" };
+      },
+    } as never);
+    for (let waited = 0; waited < 2_000 && bgSent.length === 0; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(bgMid?.status, "running");
+    assert.equal(bgMid?.failoverTrail, undefined, "background launch clears the stale trail");
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -716,3 +716,26 @@ test("a recovery failure of a row with a retry pending names the interrupted ret
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a task-level retry after a failover starts the new attempt without the previous attempt's trail", async () => {
+  await withRoot(async (root) => {
+    let midRetry: ReturnType<typeof historyOf>;
+    const run = harness(root, { maxRetries: 1 }, async (input, attempt) => {
+      if (attempt === 0) {
+        input.onFailover?.({
+          primaryModel: "faux/vendor/model",
+          model: "faux/other",
+          trail: [{ model: "faux/vendor/model", reason: "429" }],
+        });
+        assert.equal(historyOf(root)?.failoverTrail?.length, 1, "trail recorded by the failover");
+        throw new Error("503 Service Unavailable");
+      }
+      midRetry = historyOf(root);
+      return { conversationId: "child", answer: DONE_ANSWER, usage };
+    });
+    await executeDurableTask(run.options);
+    await until(() => run.sent.length === 1);
+    assert.equal(midRetry?.status, "running");
+    assert.equal(midRetry?.failoverTrail, undefined, "retry reset clears the failover trail");
+  });
+});

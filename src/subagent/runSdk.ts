@@ -545,10 +545,9 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
             : "No model available for SDK subagent execution",
         );
         firstError ??= failure;
-        const failedLabel = requestedModel || "(default)";
-        trail.push(`${failedLabel}: ${failure.message}`);
+        trail.push(`${requestedModel ?? "(default)"}: ${failure.message}`);
         if (index + 1 < attempts.length) {
-          notifyFailover(failedLabel, failure.message, index + 1);
+          notifyFailover(requestedModel ?? "(default)", failure.message, index + 1);
           continue;
         }
         if (trail.length > 1 && firstError) throw failoverExhaustedError(firstError, trail);
@@ -583,8 +582,7 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
         if (error instanceof SdkSubagentInterruptedError) throw error;
         const failure = error instanceof Error ? error : new Error(errorMessageOf(error));
         firstError ??= failure;
-        const failedLabel = requestedModel || `${model.provider}/${model.id}`;
-        trail.push(`${failedLabel}: ${failure.message}`);
+        trail.push(`${requestedModel}: ${failure.message}`);
         if (
           shouldRetrySdkWithNextModel({
             error,
@@ -593,7 +591,7 @@ export async function runSdkSubagent(options: RunSdkSubagentOptions): Promise<{
             remaining: attempts.length - index - 1,
           })
         ) {
-          notifyFailover(failedLabel, failure.message, index + 1);
+          notifyFailover(requestedModel ?? "(default)", failure.message, index + 1);
           continue;
         }
         if (trail.length > 1 && firstError) throw failoverExhaustedError(firstError, trail);

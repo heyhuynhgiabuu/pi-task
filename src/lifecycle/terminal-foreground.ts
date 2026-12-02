@@ -2,6 +2,7 @@ import {
   findJsonlSessionByName,
   upsertTaskSessionHistory,
 } from "../conversation.js";
+import { FAILOVER_HISTORY_FIELDS } from "../domain/lifecycle.js";
 import {
   assessTaskResult,
   buildTaskEnvelope,
@@ -106,7 +107,7 @@ export async function executeTerminalForegroundTask({
     ownerSessionId,
     ownerLeafId,
     ownerPid: process.pid,
-  });
+  }, { clear: FAILOVER_HISTORY_FIELDS });
 
   const stopProgress = startForegroundProgressPolling({
     taskId: id,
@@ -176,7 +177,7 @@ export async function executeTerminalForegroundTask({
     background: false,
     ownerSessionId,
     ownerLeafId,
-  });
+  }, { clear: FAILOVER_HISTORY_FIELDS });
   if (phase === "done") {
     if (handle.backend === "herdr") await terminalBackend.close(handle);
     else killAgentPane(paneId, originalPane);

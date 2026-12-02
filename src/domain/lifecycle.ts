@@ -19,6 +19,7 @@ import {
   type TaskId,
 } from "./identity.js";
 import { err, ok, type Result } from "./result.js";
+import { capFailoverReason } from "../model-failover.js";
 
 export type TaskLifecycleStatus = TaskSessionHistoryEntry["status"];
 export type TerminalTaskStatus = Exclude<TaskLifecycleStatus, "running">;
@@ -166,12 +167,18 @@ const isFailoverTrailEntry = (value: unknown): value is FailoverTrailEntry =>
   isPlainRecord(value) &&
   typeof value.model === "string" &&
   typeof value.reason === "string";
+/**
+ * Decode caps each reason at `MAX_FAILOVER_REASON_CHARS` so a foreign or
+ * hand-edited row cannot flow unbounded text into a replayed notice. Rows the
+ * writer produced are already within the cap, so encode(decode(row)) is stable
+ * for them; an over-cap foreign row is the one deliberate exception.
+ */
 const failoverTrailCodec: FieldCodec<FailoverTrailEntry[]> = {
   isValid: (v): v is FailoverTrailEntry[] =>
     Array.isArray(v) && v.every(isFailoverTrailEntry),
   decode: (v) =>
     Array.isArray(v) && v.every(isFailoverTrailEntry)
-      ? v.map((entry) => ({ ...entry }))
+      ? v.map((entry) => ({ ...entry, reason: capFailoverReason(entry.reason) }))
       : undefined,
 };
 
@@ -268,6 +275,17 @@ export type HistoryClearableField =
   | "primaryModel"
   | "model"
   | "failoverTrail";
+
+/**
+ * Failover bookkeeping of one run. Only the SDK and durable backends record it,
+ * so a launch or settle write for any other backend clears it: a reopened task
+ * id must not carry the previous run's trail into a run that never failed over.
+ */
+export const FAILOVER_HISTORY_FIELDS = [
+  "primaryModel",
+  "model",
+  "failoverTrail",
+] as const satisfies readonly HistoryClearableField[];
 
 function isTaskLifecycleStatus(value: unknown): value is TaskLifecycleStatus {
   return (

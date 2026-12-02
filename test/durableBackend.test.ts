@@ -5179,3 +5179,67 @@ test("durable failover history write failure is best-effort and resumed run clea
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("durable foreground launch clears a stale failoverTrail before the run starts (mid-run row)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-durable-launch-clear-"));
+  const piDir = join(root, ".pi");
+  try {
+    const id = "t-durable-launch-clear";
+    upsertTaskSessionHistory(piDir, {
+      id,
+      agentType: "general",
+      description: "Seed",
+      sessionName: `task-${id}`,
+      startedAt: 1_000,
+      piDir,
+      dir: join(piDir, "artifacts"),
+      backend: "durable",
+      status: "done",
+      background: false,
+      completedAt: 2_000,
+      primaryModel: "faux/primary",
+      model: "faux/fallback",
+      failoverTrail: [{ model: "faux/primary", reason: "429" }],
+    });
+    let mid: ReturnType<typeof readTaskSessionHistory>[number] | undefined;
+    await executeDurableTask({
+      id,
+      agent: {
+        name: "general",
+        description: "Relaunch",
+        body: "",
+        source: "project",
+        path: "test-agent.md",
+      },
+      description: "Relaunch",
+      sessionName: `task-${id}`,
+      prompt: "Again.",
+      cwd: root,
+      toolCallId: "call-lc",
+      ctx: { modelRegistry: {} } as never,
+      pi: {} as never,
+      piDir,
+      artifactsDir: join(piDir, "artifacts"),
+      isBackground: false,
+      backgroundTasks: new Map(),
+      foregroundTasks: new Map(),
+      deliveryGuard: new DeliveryGuard(),
+      taskWidget: { openTaskView() {}, closeTaskView() {}, registerAutoMirror() {}, noteTaskFinished() {}, setLiveTranscript() {} } as never,
+      clearTaskWidgetIfIdle: () => {},
+      ensureTaskWidget: () => {},
+      enqueueDelivery: (delivery) => delivery(),
+      runTask: async () => {
+        mid = readTaskSessionHistory(piDir).find((entry) => entry.id === id);
+        return {
+          conversationId: "lc-child",
+          answer: "Status: success\nok",
+          usage: { models: {}, tools: {}, totals: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costTotal: 0 } },
+        };
+      },
+    });
+    assert.equal(mid?.status, "running");
+    assert.equal(mid?.failoverTrail, undefined, "launch clears the stale trail");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

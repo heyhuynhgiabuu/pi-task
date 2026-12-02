@@ -9,7 +9,11 @@ import {
   upsertTaskSessionHistory,
   writeRegistry,
 } from "../conversation.js";
-import { decodeTaskRecord, type TaskLifecycleState } from "../domain/lifecycle.js";
+import {
+  decodeTaskRecord,
+  FAILOVER_HISTORY_FIELDS,
+  type TaskLifecycleState,
+} from "../domain/lifecycle.js";
 import { assertNever } from "../domain/result.js";
 import {
   assessTaskResult,
@@ -882,7 +886,7 @@ export function completeTask({
         }
       : {}),
     ...(priorEntry?.ownerPid !== undefined ? { ownerPid: priorEntry.ownerPid } : {}),
-  });
+  }, { clear: FAILOVER_HISTORY_FIELDS });
 
   let cleanupSucceeded = true;
   try {

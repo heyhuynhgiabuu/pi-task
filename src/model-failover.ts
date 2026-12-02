@@ -16,15 +16,22 @@ export type { FailoverTrailEntry };
 /** Cap persisted failover reason text so a huge provider error cannot bloat history. */
 export const MAX_FAILOVER_REASON_CHARS = 500;
 
+/** Bound a failure reason to `maxChars`, ending a truncated one with an ellipsis. */
+export function capFailoverReason(
+  reason: string,
+  maxChars = MAX_FAILOVER_REASON_CHARS,
+): string {
+  if (reason.length <= maxChars) return reason;
+  if (maxChars <= 1) return "…".slice(0, maxChars);
+  return `${reason.slice(0, maxChars - 1)}…`;
+}
+
 /** Flatten whitespace and bound a failure reason to a safe single-line excerpt. */
 export function formatFailoverReason(
   reason: string,
   maxChars = MAX_FAILOVER_REASON_CHARS,
 ): string {
-  const normalized = reason.replace(/\s+/g, " ").trim();
-  if (normalized.length <= maxChars) return normalized;
-  if (maxChars <= 1) return "…".slice(0, maxChars);
-  return `${normalized.slice(0, maxChars - 1)}…`;
+  return capFailoverReason(reason.replace(/\s+/g, " ").trim(), maxChars);
 }
 
 /** Why an attempt was considered safe to retry on the next model. */

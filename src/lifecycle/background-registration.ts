@@ -3,6 +3,7 @@ import {
   updateRegistry,
   upsertTaskSessionHistory,
 } from "../conversation.js";
+import { FAILOVER_HISTORY_FIELDS } from "../domain/lifecycle.js";
 import { ignoreStaleExtensionCtx } from "../stale-ctx.js";
 import type { BackgroundTask, RegistryEntry } from "../types.js";
 
@@ -57,11 +58,17 @@ export function registerBackgroundTask({
   };
 
   updateRegistry(piDir, (entries) => [...entries, entry]);
-  upsertTaskSessionHistory(piDir, {
-    ...entry,
-    status: "running",
-    background: true,
-  });
+  // A reopened SDK or durable task id keeps its row; a terminal run never
+  // fails over, so the previous run's trail must not survive into this one.
+  upsertTaskSessionHistory(
+    piDir,
+    {
+      ...entry,
+      status: "running",
+      background: true,
+    },
+    { clear: FAILOVER_HISTORY_FIELDS },
+  );
   // This audit trail is best-effort because OpenPi can replace sessions while
   // an older pi-task closure is still unwinding. The JSON registry/history
   // above are the durable source of truth.

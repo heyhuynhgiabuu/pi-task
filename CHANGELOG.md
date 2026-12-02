@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-02
+
+### Fixed
+
+- A durable task that was resumed and failed or was cancelled before its prompt was admitted no longer loses the child id recorded by its earlier run. Each attempt wrote `conversationId: undefined` into the task history row, and the merge erased the stored id, so the next resume treated an existing child as never submitted and resent the full first-launch contract.
+
 ## [0.19.0] - 2026-12-02
 
 ### Fixed

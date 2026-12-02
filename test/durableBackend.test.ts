@@ -2006,6 +2006,34 @@ test("a foreground result that finished on a fallback model tells the parent whi
   }
 });
 
+test("a resumed durable run that fails before submission keeps the recorded child id", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-task-durable-keep-child-"));
+  const piDir = join(root, ".pi");
+  try {
+    upsertTaskSessionHistory(piDir, {
+      id: "t-keep-child", agentType: "general", description: "earlier run", sessionName: "task-t-keep-child",
+      startedAt: 100, completedAt: 200, piDir, dir: join(piDir, "artifacts"), cwd: root,
+      backend: "durable", status: "done", background: false, conversationId: "7",
+    });
+    await executeDurableTask({
+      id: "t-keep-child",
+      agent: { name: "general", description: "General task", body: "", source: "project", path: "test-agent.md" },
+      description: "resume", sessionName: "task-t-keep-child", prompt: "Continue.", cwd: root,
+      toolCallId: "call-keep-child", ctx: { modelRegistry: {} } as never, pi: {} as never,
+      piDir, artifactsDir: join(piDir, "artifacts"), isBackground: false,
+      backgroundTasks: new Map(), foregroundTasks: new Map(), deliveryGuard: new DeliveryGuard(),
+      taskWidget: { openTaskView() {}, closeTaskView() {}, registerAutoMirror() {}, noteTaskFinished() {}, setLiveTranscript() {} } as never,
+      clearTaskWidgetIfIdle: () => {}, ensureTaskWidget: () => {}, enqueueDelivery: (delivery) => delivery(),
+      runTask: async () => { throw new Error("model unavailable before submission"); },
+    });
+    const row = readTaskSessionHistory(piDir).find((entry) => entry.id === "t-keep-child");
+    assert.equal(row?.status, "failed");
+    assert.equal(row?.conversationId, "7", "the earlier child is still the child to resume");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("foreground durable work registers and opens its task view until the result is ready", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-task-durable-foreground-view-"));
   const foregroundTasks = new Map<string, import("../src/types.js").BackgroundTask>();

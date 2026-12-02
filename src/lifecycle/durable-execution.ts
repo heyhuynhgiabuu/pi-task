@@ -856,7 +856,10 @@ export async function executeDurableTask({
     piDir,
     dir: artifactsDir,
     cwd,
-    conversationId,
+    // upsert spread-merges: an explicit `undefined` would erase the child id a
+    // previous attempt recorded, so a retry of a never-submitted run would
+    // look like it had no child.
+    ...(conversationId !== undefined ? { conversationId } : {}),
     background: isBackground,
     backend: "durable" as const,
     durableRequestId: requestId,

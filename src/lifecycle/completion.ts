@@ -9,6 +9,8 @@ import {
   upsertTaskSessionHistory,
   writeRegistry,
 } from "../conversation.js";
+import { decodeTaskRecord, type TaskLifecycleState } from "../domain/lifecycle.js";
+import { assertNever } from "../domain/result.js";
 import {
   assessTaskResult,
   completionDeliveryOptions,
@@ -507,9 +509,24 @@ export function createCompletionDeliveryQueue(windowMs = 200): CompletionDeliver
 
 type FinishedTaskEntry = TaskSessionHistoryEntry & { status: Exclude<TaskStateName, "running"> };
 
+function isFinishedTaskState(state: TaskLifecycleState): boolean {
+  switch (state.status) {
+    case "done":
+    case "failed":
+    case "cancelled":
+    case "timeout":
+      return true;
+    case "running":
+    case "aborted":
+      return false;
+    default:
+      return assertNever(state);
+  }
+}
+
 function isFinishedTaskEntry(entry: TaskSessionHistoryEntry): entry is FinishedTaskEntry {
-  return entry.status === "done" || entry.status === "failed" ||
-    entry.status === "cancelled" || entry.status === "timeout";
+  const decoded = decodeTaskRecord(entry);
+  return decoded.ok && isFinishedTaskState(decoded.value.state);
 }
 
 /** Older lost notices are not replayed, so an upgrade cannot flood an old session. */
@@ -620,10 +637,12 @@ export async function resolveLostNoticeDurableLiveness(input: {
   const probes = new Map<string, Promise<DurableLockHolder | undefined>>();
   const verdicts = new Map<string, DurableOwnerLiveness>();
   for (const entry of input.history) {
+    const decoded = decodeTaskRecord(entry);
     if (
-      entry.backend !== "durable" ||
+      !decoded.ok ||
+      decoded.value.child.kind !== "durable" ||
       entry.ownerPid === undefined ||
-      !isFinishedTaskEntry(entry) ||
+      !isFinishedTaskState(decoded.value.state) ||
       !entry.background ||
       entry.comparisonGroupId !== undefined ||
       entry.ownerSessionId !== input.sessionId ||
@@ -632,7 +651,7 @@ export async function resolveLostNoticeDurableLiveness(input: {
     ) continue;
     let databasePath: string | undefined;
     try {
-      databasePath = resolveDurableStorePath(input.piDir, entry.durableStore);
+      databasePath = resolveDurableStorePath(input.piDir, decoded.value.child.durableStore);
     } catch {
       // A recorded store outside `durable/` cannot be probed; the pid decides.
       continue;

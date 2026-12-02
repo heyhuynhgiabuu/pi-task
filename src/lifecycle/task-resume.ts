@@ -3,25 +3,25 @@ import { existsSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   findJsonlSessionByName,
-  findTaskSessionHistory,
+  findTaskHistoryRecord,
   readRegistry,
   repairTaskSessionRef,
 } from "../conversation.js";
 import {
   createTaskId,
   parseConversationSlug,
-  parseDurableConversationId,
   parseSessionFilePath,
   parseTaskId,
 } from "../domain/identity.js";
+import { encodeTaskRecord } from "../domain/lifecycle.js";
 import type { ResumeIntent } from "../domain/launch-plan.js";
+import { assertNever } from "../domain/result.js";
 import { taskRejectionToToolResult } from "../tool/rejection.js";
 import type { TaskStartRequest } from "../task-control.js";
 import type {
   BackgroundTask,
   ExecutionBackend,
   RegistryEntry,
-  TaskSessionHistoryEntry,
 } from "../types.js";
 import type { DeliveryGuard } from "../panel/delivery.js";
 import { reattachAndSteerLiveTask } from "./live-reattach.js";
@@ -30,12 +30,6 @@ export interface TaskResumeResult {
   content: [{ type: "text"; text: string }];
   details: Record<string, unknown>;
   isError?: boolean;
-}
-
-function isDurableTaskHistoryEntry(
-  entry: RegistryEntry | TaskSessionHistoryEntry | null | undefined,
-): entry is TaskSessionHistoryEntry {
-  return entry?.backend === "durable" && "status" in entry;
 }
 
 export type TaskResumeResolution =
@@ -89,89 +83,95 @@ export function resolveTaskResume({
   const registryEntry = entries.find(
     (entry) => entry.id === requestedTaskId || entry.sessionName === requestedTaskId,
   );
-  let entry =
-    registryEntry ??
-    findTaskSessionHistory(piDir, requestedTaskId) ??
-    findJsonlSessionByName(piDir, requestedTaskId, agentName);
+  const historyRecord = registryEntry
+    ? undefined
+    : findTaskHistoryRecord(piDir, requestedTaskId);
 
-  if (isDurableTaskHistoryEntry(entry)) {
+  if (historyRecord && historyRecord.child.kind === "durable") {
+    const entryAgentType = historyRecord.agentType ?? "";
+    const sessionName = historyRecord.sessionName ?? `task-${historyRecord.id}`;
     // A resume runs the stored child, whose instructions came from the agent that created it.
     // Resuming under a different agent would present one agent's body under another's name, so
     // the mismatch is refused instead of silently re-labelled.
-    if (entry.agentType !== agentName) {
+    if (entryAgentType !== agentName) {
       return {
         kind: "handled",
         result: taskRejectionToToolResult({
           code: "durable_agent_mismatch",
           requestedTaskId,
-          taskId: entry.id,
-          entryAgentType: entry.agentType,
+          taskId: historyRecord.id,
+          entryAgentType,
           requestedAgentType: agentName,
         }),
       };
     }
-    if (entry.cleanupPending) {
+    if (historyRecord.cleanupPending) {
       return {
         kind: "handled",
         result: taskRejectionToToolResult({
           code: "cleanup_pending",
           subject: "durable_task",
           target: requestedTaskId,
-          taskId: entry.id,
+          taskId: historyRecord.id,
         }),
       };
     }
-    if (entry.status === "running") {
+    if (historyRecord.state.status === "running") {
       return {
         kind: "handled",
         result: taskRejectionToToolResult({
           code: "durable_task_still_running",
           requestedTaskId,
-          taskId: entry.id,
+          taskId: historyRecord.id,
         }),
       };
     }
-    const id = parseTaskId(entry.id);
-    if (!id) {
-      return {
-        kind: "handled",
-        result: taskRejectionToToolResult({
-          code: "unknown_task_id",
-          requestedTaskId,
-        }),
-      };
-    }
+    const id = historyRecord.id;
     const conversationSlug = parseConversationSlug(conversationId);
-    const durableConversationId = parseDurableConversationId(entry.conversationId);
-    const intent: ResumeIntent =
-      durableConversationId !== undefined
-        ? {
-            kind: "reopen-durable",
-            id,
-            sessionName: entry.sessionName,
-            durableConversationId,
-            ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
-            ...(entry.cwd !== undefined ? { persistedCwd: entry.cwd } : {}),
-          }
-        : {
-            kind: "retry-unsubmitted-durable",
-            id,
-            sessionName: entry.sessionName,
-            ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
-            ...(entry.cwd !== undefined ? { persistedCwd: entry.cwd } : {}),
-          };
+    let intent: ResumeIntent;
+    let resume: boolean;
+    switch (historyRecord.child.binding.kind) {
+      case "created":
+        intent = {
+          kind: "reopen-durable",
+          id,
+          sessionName,
+          durableConversationId: historyRecord.child.binding.durableConversationId,
+          ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
+          ...(historyRecord.cwd !== undefined ? { persistedCwd: historyRecord.cwd } : {}),
+        };
+        resume = true;
+        break;
+      case "unsubmitted":
+        intent = {
+          kind: "retry-unsubmitted-durable",
+          id,
+          sessionName,
+          ...(conversationSlug !== undefined ? { conversationId: conversationSlug } : {}),
+          ...(historyRecord.cwd !== undefined ? { persistedCwd: historyRecord.cwd } : {}),
+        };
+        resume = false;
+        break;
+      default:
+        return assertNever(historyRecord.child.binding);
+    }
     return {
       kind: "continue",
       taskParams,
       intent,
       id,
-      sessionName: entry.sessionName,
+      sessionName,
       // A run that failed before submission never created a child conversation.
-      resume: durableConversationId !== undefined,
+      resume,
       backend: "durable",
-      ...(entry.cwd !== undefined ? { persistedTaskCwd: entry.cwd } : {}),
+      ...(historyRecord.cwd !== undefined ? { persistedTaskCwd: historyRecord.cwd } : {}),
     };
   }
+
+  let entry =
+    registryEntry ??
+    (historyRecord ? encodeTaskRecord(historyRecord) : undefined) ??
+    findJsonlSessionByName(piDir, requestedTaskId, agentName);
 
   // Older history entries can lack the JSONL path needed by `pi --session`, or
   // hold a stale one. Repair it (and the durable record) before the spawn

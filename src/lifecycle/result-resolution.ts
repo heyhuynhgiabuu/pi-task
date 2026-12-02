@@ -15,6 +15,7 @@ import {
   findJsonlSessionByName,
   findTaskSessionHistory,
 } from "../conversation.js";
+import { decodeTaskRecord } from "../domain/lifecycle.js";
 import { ownerAllowsResult, type SessionView } from "../panel/delivery.js";
 import {
   deriveTaskResultText,
@@ -69,31 +70,40 @@ function resolveOne(
       { phase: "failed", error: "unknown_results_from", task_id: id },
     );
   }
-  if (!ownerAllowsResult(session, entry)) {
+  const decoded = decodeTaskRecord(entry);
+  if (!decoded.ok) {
     return reject(
-      `results_from references "${entry.id}", which belongs to another Pi session or branch. A result may only be injected into the conversation that spawned that task; run the follow-up from there.`,
-      { phase: "failed", error: "results_from_foreign_owner", task_id: entry.id },
+      `results_from references "${id}", which is not a valid task record in this project.`,
+      { phase: "failed", error: "unknown_results_from", task_id: id },
     );
   }
-  if (entry.status !== "done") {
+  const record = decoded.value;
+  const agentType = record.agentType ?? "task";
+  if (!ownerAllowsResult(session, entry)) {
     return reject(
-      `results_from references "${entry.id}" (${entry.agentType}), which is ${entry.status} rather than done. Wait for its result before depending on it; a running or unfinished task has no result to inject.`,
+      `results_from references "${record.id}", which belongs to another Pi session or branch. A result may only be injected into the conversation that spawned that task; run the follow-up from there.`,
+      { phase: "failed", error: "results_from_foreign_owner", task_id: record.id },
+    );
+  }
+  if (record.state.status !== "done") {
+    return reject(
+      `results_from references "${record.id}" (${agentType}), which is ${record.state.status} rather than done. Wait for its result before depending on it; a running or unfinished task has no result to inject.`,
       {
         phase: "failed",
         error: "results_from_not_settled",
-        task_id: entry.id,
-        task_status: entry.status,
+        task_id: record.id,
+        task_status: record.state.status,
       },
     );
   }
-  const text = (entry.resultText ?? deriveTaskResultText(entry)).trim();
+  const text = (record.state.resultText ?? deriveTaskResultText(entry)).trim();
   if (!text) {
     return reject(
-      `results_from references "${entry.id}" (${entry.agentType}), but its result text was not recorded and its session file has no final message. Read the task with the /task panel or /agents, then pass its content in the prompt instead.`,
-      { phase: "failed", error: "results_from_empty", task_id: entry.id },
+      `results_from references "${record.id}" (${agentType}), but its result text was not recorded and its session file has no final message. Read the task with the /task panel or /agents, then pass its content in the prompt instead.`,
+      { phase: "failed", error: "results_from_empty", task_id: record.id },
     );
   }
-  return { taskId: entry.id, agentType: entry.agentType, content: truncateResultText(text) };
+  return { taskId: record.id, agentType, content: truncateResultText(text) };
 }
 
 /**

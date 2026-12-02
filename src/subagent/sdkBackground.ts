@@ -2,7 +2,9 @@ import {
   DurableStateError,
   readTaskSessionHistory,
   upsertTaskSessionHistory,
+  type UpsertTaskSessionHistoryOptions,
 } from "../conversation.js";
+import { decodeTaskRecord } from "../domain/lifecycle.js";
 import { assessTaskResult, parseResultXml, taskStateLine } from "../helpers.js";
 import { truncateResultText } from "../result-passing.js";
 import { TASK_BACKGROUND_RECEIPT_GUIDANCE } from "../constants.js";
@@ -98,6 +100,7 @@ export function startSdkBackgroundTask<TResult extends SdkBackgroundResult>(
   const record = (
     status: TaskSessionHistoryEntry["status"],
     extra?: HistoryExtras,
+    options?: UpsertTaskSessionHistoryOptions,
   ) => {
     upsertTaskSessionHistory(input.piDir, {
       id: input.id,
@@ -128,12 +131,12 @@ export function startSdkBackgroundTask<TResult extends SdkBackgroundResult>(
       comparisonDescription: input.comparisonDescription,
       comparisonIndex: input.comparisonIndex,
       ...extra,
-    });
+    }, options);
   };
 
   try {
     // A new run must not inherit a previous run's recorded TPS.
-    record("running", { tokensPerSecond: undefined });
+    record("running", undefined, { clear: ["tokensPerSecond"] });
   } catch (error) {
     reportDurableRecordFailure(error, "launch");
     // A durable-write failure at launch must not prevent the task from
@@ -217,14 +220,16 @@ export function reconcileStaleSdkBackgroundTasks(
   const staleIds: string[] = [];
   const isProcessAlive = options.isProcessAlive ?? isProcessAliveOrUnknown;
   for (const entry of readTaskSessionHistory(piDir)) {
+    const decoded = decodeTaskRecord(entry);
+    if (!decoded.ok) continue;
+    const { state, child } = decoded.value;
+    const isUnattributedLegacy = child.kind === "sdk" && child.backend === undefined;
     if (
-      entry.status !== "running" ||
+      state.status !== "running" ||
       !entry.background ||
-      entry.handle ||
-      entry.paneId ||
       durableTaskIds.has(entry.id) ||
-      (entry.backend === undefined && entry.comparisonGroupId === undefined) ||
-      (entry.backend !== undefined && entry.backend !== "sdk")
+      child.kind !== "sdk" ||
+      (isUnattributedLegacy && entry.comparisonGroupId === undefined)
     ) {
       continue;
     }

@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import {
   readTaskSessionHistory,
 } from "./conversation.js";
+import { decodeTaskRecord } from "./domain/lifecycle.js";
 import {
   assessTaskResult,
   countToolUses,
@@ -28,7 +29,10 @@ export type ComparisonRestoreObserver = (
 function comparisonRunFromHistory(
   entry: TaskSessionHistoryEntry,
 ): ComparisonRunResult | undefined {
-  if (entry.status === "running" || !entry.comparisonModel) return undefined;
+  const decoded = decodeTaskRecord(entry);
+  if (!decoded.ok) return undefined;
+  const { state } = decoded.value;
+  if (state.status === "running" || !entry.comparisonModel) return undefined;
 
   const sessionDir = entry.sessionRef
     ? dirname(entry.sessionRef)
@@ -50,15 +54,15 @@ function comparisonRunFromHistory(
 
   const parsed = parseResultXml(output);
   const assessment = assessTaskResult(parsed);
-  const completedNormally = entry.status === "done" && sessionFailure === undefined;
+  const completedNormally = state.status === "done" && sessionFailure === undefined;
   const { toolUses } = countToolUses(sessionDir, entry.sessionName);
   return {
     model: entry.comparisonModel,
     taskId: entry.id,
     status: completedNormally
-      ? entry.reportedStatus ?? assessment.reportedStatus
+      ? state.reportedStatus ?? assessment.reportedStatus
       : "failure",
-    rawStatus: entry.rawStatus ?? (completedNormally ? assessment.rawStatus : entry.status),
+    rawStatus: state.rawStatus ?? (completedNormally ? assessment.rawStatus : state.status),
     summary: parsed.summary,
     findings: parsed.findings,
     evidence: parsed.evidence,
@@ -66,11 +70,11 @@ function comparisonRunFromHistory(
     caveats: parsed.caveats,
     nextSteps: parsed.next_steps,
     toolUses,
-    durationMs: Math.max(0, (entry.completedAt ?? entry.startedAt) - entry.startedAt),
+    durationMs: Math.max(0, (state.completedAt ?? entry.startedAt) - entry.startedAt),
     sessionPath: entry.sessionRef,
     error: completedNormally
       ? undefined
-      : sessionFailure || parsed.summary || `Task ${entry.status}`,
+      : sessionFailure || parsed.summary || `Task ${state.status}`,
   };
 }
 
@@ -119,15 +123,16 @@ export function restoreComparisonGroups(
   }
 
   for (const history of readTaskSessionHistory(piDir)) {
-    const backend = history.handle?.backend ?? history.backend;
+    const decoded = decodeTaskRecord(history);
+    if (!decoded.ok) continue;
+    const { state, child } = decoded.value;
     const terminal =
-      backend === "tmux" ||
-      backend === "herdr" ||
-      Boolean(history.paneId) ||
+      child.kind === "terminal-pi" ||
+      child.kind === "terminal-claude" ||
       Boolean(history.sessionRef) ||
       Boolean(
         history.background &&
-          history.status !== "running" &&
+          state.status !== "running" &&
           history.comparisonGroupId &&
           history.comparisonModel,
       );
@@ -136,7 +141,7 @@ export function restoreComparisonGroups(
       !terminal ||
       !history.comparisonGroupId ||
       !history.comparisonModel ||
-      (history.status === "running" && !backgroundTasks.has(history.id))
+      (state.status === "running" && !backgroundTasks.has(history.id))
     ) {
       continue;
     }

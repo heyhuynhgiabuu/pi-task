@@ -15,6 +15,7 @@ import { join, resolve, sep } from "node:path";
 
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { readTaskSessionHistory } from "../conversation.js";
+import { decodeTaskRecord } from "../domain/lifecycle.js";
 import { isStaleExtensionCtxError } from "../stale-ctx.js";
 import { DurableTranscript, type DurableChildHistoryTranscript } from "../panel/durable-transcript.js";
 import { MAX_TRANSCRIPT_ITEMS } from "../panel/transcript.js";
@@ -2261,21 +2262,26 @@ async function scopedDurableHistory(
 ): Promise<{ current: DurableHistoryEntry; entries: DurableHistoryEntry[] }> {
   const history = readTaskSessionHistory(piDir);
   const current = history.find((entry) => entry.id === currentTaskId);
-  if (!current || current.backend !== "durable" || current.runtime === "claude") {
+  const decodedCurrent = current ? decodeTaskRecord(current) : undefined;
+  if (!current || !decodedCurrent?.ok || decodedCurrent.value.child.kind !== "durable") {
     throw new Error(`No durable child history is attributed to task ${currentTaskId}.`);
   }
   const children = await handle.harness.snapshot(handle.children, handle.context);
   const mappedConversationId = (entry: DurableHistoryEntry): string | undefined => {
-    if (entry.backend !== "durable" || entry.runtime === "claude") return undefined;
+    const decoded = decodeTaskRecord(entry);
+    if (!decoded.ok || decoded.value.child.kind !== "durable") return undefined;
     const owned = children?.byOwner[durableOwnerKey(entry.id)];
     if (!owned || owned.conversationId === undefined) return undefined;
     const conversationId = String(owned.conversationId);
     // A missing legacy field may be recovered only from the task-id-specific
     // durable owner map. Any recorded value remains an assertion to verify.
-    if (
-      entry.conversationId !== undefined &&
-      (typeof entry.conversationId !== "string" || entry.conversationId !== conversationId)
-    ) return undefined;
+    const recordedConversationId =
+      decoded.value.child.binding.kind === "created"
+        ? decoded.value.child.binding.durableConversationId
+        : undefined;
+    if (recordedConversationId !== undefined && recordedConversationId !== conversationId) {
+      return undefined;
+    }
     return conversationId;
   };
   const currentConversationId = mappedConversationId(current);

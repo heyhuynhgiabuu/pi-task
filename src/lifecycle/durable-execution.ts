@@ -46,6 +46,8 @@ import {
   readTaskSessionHistory,
   upsertTaskSessionHistory,
 } from "../conversation.js";
+import { decodeTaskRecord } from "../domain/lifecycle.js";
+import { assertNever } from "../domain/result.js";
 import type {
   TaskSessionHistoryEntry,
   BackgroundTask,
@@ -236,8 +238,20 @@ function interruptedRetryLine(history: TaskSessionHistoryEntry | undefined): str
  * legacy row from before `backend` was recorded that has no pane or handle.
  */
 function mayHaveDurableChild(history: TaskSessionHistoryEntry): boolean {
-  return history.backend === "durable" ||
-    (history.backend === undefined && !history.paneId && !history.handle);
+  const decoded = decodeTaskRecord(history);
+  if (!decoded.ok) return false;
+  const { child } = decoded.value;
+  switch (child.kind) {
+    case "durable":
+      return true;
+    case "sdk":
+      return child.backend === undefined;
+    case "terminal-pi":
+    case "terminal-claude":
+      return false;
+    default:
+      return assertNever(child);
+  }
 }
 
 /**
@@ -1218,7 +1232,11 @@ export async function executeDurableTask({
   // backend, but the run is durable — a parent crash resumes it instead of
   // losing it, and a later run of the same task id returns the same child.
   // A new run must not inherit the previous run's TPS if it is never measured.
-  upsertTaskSessionHistory(piDir, { ...historyBase, status: "running", tokensPerSecond: undefined });
+  upsertTaskSessionHistory(
+    piDir,
+    { ...historyBase, status: "running" },
+    { clear: ["tokensPerSecond"] },
+  );
   const foregroundTask: BackgroundTask = {
     dir: artifactsDir,
     cwd,

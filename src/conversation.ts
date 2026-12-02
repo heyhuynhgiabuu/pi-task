@@ -10,6 +10,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import {
+  decodeTaskRecord,
+  encodeTaskRecord,
+  mergeTaskHistoryFields,
+  type HistoryClearableField,
+  type TaskRecord,
+} from "./domain/lifecycle.js";
 import { deriveTaskResultText, truncateResultText } from "./result-passing.js";
 import { isTerminalHandle, type TerminalHandle } from "./subagent/terminalBackend.js";
 import type { RegistryEntry, TaskSessionHistoryEntry } from "./types.js";
@@ -306,13 +313,35 @@ function getTaskSessionHistoryPath(piDir: string): string {
 }
 
 function parseTaskSessionHistory(parsed: unknown): TaskSessionHistoryEntry[] {
+  return decodeTaskHistoryRecords(parsed).map(encodeTaskRecord);
+}
+
+function decodeTaskHistoryRecords(parsed: unknown): TaskRecord[] {
   if (!Array.isArray(parsed)) return [];
-  // The history file is persisted state: drop corrupt elements (null,
-  // non-objects) at this single ingest point so every consumer is safe.
-  return parsed.filter(
-    (entry): entry is TaskSessionHistoryEntry =>
-      Boolean(entry) && typeof entry === "object",
-  );
+  // The history file is persisted state: drop undecodable elements (null,
+  // non-objects, invalid records) at this single ingest point without
+  // crashing startup or modifying the file on disk.
+  const records: TaskRecord[] = [];
+  for (const item of parsed) {
+    const decoded = decodeTaskRecord(item);
+    if (decoded.ok) records.push(decoded.value);
+  }
+  return records;
+}
+
+export function readTaskHistoryRecords(piDir: string): TaskRecord[] {
+  const file = getTaskSessionHistoryPath(piDir);
+  const parsed = readDurableJson(file);
+  if (parsed === undefined) return [];
+  if (!Array.isArray(parsed)) unreadableShape(file);
+  return decodeTaskHistoryRecords(parsed);
+}
+
+export function findTaskHistoryRecord(
+  piDir: string,
+  taskId: string,
+): TaskRecord | undefined {
+  return readTaskHistoryRecords(piDir).find((record) => record.id === taskId);
 }
 
 export function readTaskSessionHistory(piDir: string): TaskSessionHistoryEntry[] {
@@ -323,6 +352,10 @@ export function readTaskSessionHistory(piDir: string): TaskSessionHistoryEntry[]
   return parseTaskSessionHistory(parsed);
 }
 
+export interface UpsertTaskSessionHistoryOptions {
+  clear?: readonly HistoryClearableField[];
+}
+
 /**
  * A settled task records its own final text, so `results_from` can inject it
  * without re-parsing a session file — including after a parent restart. Only a
@@ -330,39 +363,81 @@ export function readTaskSessionHistory(piDir: string): TaskSessionHistoryEntry[]
  * assistant turn belongs to earlier work, not to its result, and a fresh run
  * of a reused id must not inherit the previous run's answer. Derivation runs
  * before the lock so no session file is read while history is locked.
+ *
+ * Clearing is expressed as an explicit list of field names rather than setting
+ * `{ resultText: undefined }`, because the merge ignores `undefined` fields.
  */
 function withSettledResultText(
   entry: TaskSessionHistoryEntry,
-): TaskSessionHistoryEntry {
-  // Any non-`done` write clears the field. upsert spread-merges, so omitting
-  // the key would leave the previous run's answer in place: a task that just
-  // failed, was cancelled, or restarted would keep advertising a result.
-  // `undefined` is dropped by JSON.stringify, which is the clearing write.
-  if (entry.status !== "done") return { ...entry, resultText: undefined };
+  requestedClear: readonly HistoryClearableField[] = [],
+): { record: TaskSessionHistoryEntry; clear: readonly HistoryClearableField[] } {
+  const clear = new Set<HistoryClearableField>(requestedClear);
+  if (entry.status !== "done") {
+    clear.add("resultText");
+    const { resultText: _drop, ...rest } = entry;
+    return { record: rest as TaskSessionHistoryEntry, clear: [...clear] };
+  }
   // An explicitly supplied value wins: a durable or Claude child has no pi
   // session file to derive from, so its caller records the answer itself.
-  if (entry.resultText !== undefined) return entry;
+  if (entry.resultText !== undefined) {
+    clear.delete("resultText");
+    return { record: entry, clear: [...clear] };
+  }
   const derived = deriveTaskResultText(entry);
-  return { ...entry, resultText: derived ? truncateResultText(derived) : undefined };
+  if (derived) {
+    clear.delete("resultText");
+    return {
+      record: { ...entry, resultText: truncateResultText(derived) },
+      clear: [...clear],
+    };
+  }
+  clear.add("resultText");
+  const { resultText: _drop, ...rest } = entry;
+  return { record: rest as TaskSessionHistoryEntry, clear: [...clear] };
+}
+
+function isHistoryObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function upsertTaskSessionHistory(
   piDir: string,
   entry: TaskSessionHistoryEntry,
+  options?: UpsertTaskSessionHistoryOptions,
 ): void {
   const file = getTaskSessionHistoryPath(piDir);
-  const record = withSettledResultText(entry);
+  const { record, clear } = withSettledResultText(entry, options?.clear);
+  const clearSet = new Set<HistoryClearableField>(clear);
   withFileLock(file, () => {
     const parsed = readDurableJson(file);
     if (parsed !== undefined && !Array.isArray(parsed)) unreadableShape(file);
-    const entries = parseTaskSessionHistory(parsed ?? []);
-    const idx = entries.findIndex((existing) => existing.id === record.id);
-    if (idx >= 0) {
-      entries[idx] = { ...entries[idx], ...record };
-    } else {
-      entries.push(record);
+    const rawEntries: unknown[] = parsed === undefined ? [] : [...parsed];
+    const idx = rawEntries.findIndex(
+      (existing) => isHistoryObject(existing) && existing.id === record.id,
+    );
+    const existingRaw = idx >= 0 && isHistoryObject(rawEntries[idx])
+      ? rawEntries[idx]
+      : {};
+    const merged = mergeTaskHistoryFields(
+      existingRaw,
+      record as unknown as Record<string, unknown>,
+      clearSet,
+    );
+    const decoded = decodeTaskRecord(merged);
+    if (!decoded.ok) {
+      throw new Error(
+        `Invalid task history record for ${String(record.id)}: ${decoded.error.reason}${
+          decoded.error.reason === "invalid_field" ? ` (${decoded.error.field})` : ""
+        }`,
+      );
     }
-    writeJsonFile(file, entries);
+    const encoded = encodeTaskRecord(decoded.value);
+    if (idx >= 0) {
+      rawEntries[idx] = encoded;
+    } else {
+      rawEntries.push(encoded);
+    }
+    writeJsonFile(file, rawEntries);
   });
 }
 
@@ -380,24 +455,34 @@ export function failUnadmittedTaskSessionHistory(
   return withFileLock(file, () => {
     const parsed = readDurableJson(file);
     if (parsed !== undefined && !Array.isArray(parsed)) unreadableShape(file);
-    const entries = parseTaskSessionHistory(parsed ?? []);
-    const index = entries.findIndex((entry) => entry.id === expected.id);
-    const current = entries[index];
+    const rawEntries: unknown[] = parsed === undefined ? [] : [...parsed];
+    const index = rawEntries.findIndex(
+      (entry) => isHistoryObject(entry) && entry.id === expected.id,
+    );
+    if (index < 0) return false;
+    const decodedCurrent = decodeTaskRecord(rawEntries[index]);
+    if (!decodedCurrent.ok) return false;
+    const current = encodeTaskRecord(decodedCurrent.value);
     if (
-      !current ||
       current.status !== expected.status ||
       current.durableRequestId !== expected.durableRequestId ||
       current.ownerPid !== expected.ownerPid
     ) return false;
-    entries[index] = {
-      ...current,
-      status: "failed",
-      reportedStatus: "failure",
-      rawStatus: "host-restarted-before-admission",
-      resultValid: false,
-      completedAt,
-    };
-    writeJsonFile(file, entries);
+    const merged = mergeTaskHistoryFields(
+      rawEntries[index] as Record<string, unknown>,
+      {
+        status: "failed",
+        reportedStatus: "failure",
+        rawStatus: "host-restarted-before-admission",
+        resultValid: false,
+        completedAt,
+      },
+      new Set<HistoryClearableField>(["resultText"]),
+    );
+    const decodedNext = decodeTaskRecord(merged);
+    if (!decodedNext.ok) return false;
+    rawEntries[index] = encodeTaskRecord(decodedNext.value);
+    writeJsonFile(file, rawEntries);
     return true;
   });
 }
@@ -412,10 +497,17 @@ export function markComparisonGroupDelivered(
   withFileLock(file, () => {
     const parsed = readDurableJson(file);
     if (parsed !== undefined && !Array.isArray(parsed)) unreadableShape(file);
-    const entries = parseTaskSessionHistory(parsed ?? []);
+    const rawEntries: unknown[] = parsed === undefined ? [] : parsed;
     let changed = false;
-    const updated = entries.map((entry) => {
-      if (!ids.has(entry.id) || entry.comparisonDelivered === true) return entry;
+    const updated = rawEntries.map((entry) => {
+      if (
+        !isHistoryObject(entry) ||
+        typeof entry.id !== "string" ||
+        !ids.has(entry.id) ||
+        entry.comparisonDelivered === true
+      ) {
+        return entry;
+      }
       changed = true;
       return { ...entry, comparisonDelivered: true };
     });
@@ -433,10 +525,17 @@ export function markComparisonGroupPartiallyDelivered(
   withFileLock(historyFile, () => {
     const parsed = readDurableJson(historyFile);
     if (parsed !== undefined && !Array.isArray(parsed)) unreadableShape(historyFile);
-    const entries = parseTaskSessionHistory(parsed ?? []);
+    const rawEntries: unknown[] = parsed === undefined ? [] : parsed;
     let changed = false;
-    const updated = entries.map((entry) => {
-      if (!ids.has(entry.id) || entry.comparisonPartialDelivered === true) return entry;
+    const updated = rawEntries.map((entry) => {
+      if (
+        !isHistoryObject(entry) ||
+        typeof entry.id !== "string" ||
+        !ids.has(entry.id) ||
+        entry.comparisonPartialDelivered === true
+      ) {
+        return entry;
+      }
       changed = true;
       return { ...entry, comparisonPartialDelivered: true };
     });

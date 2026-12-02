@@ -1,5 +1,7 @@
 import { getExitSentinelPath } from "./subagent/exitSentinel.js";
 import { claudeSessionFilePath } from "./subagent/claudeSession.js";
+import { decodeTaskRecord, type ChildRef } from "./domain/lifecycle.js";
+import { assertNever } from "./domain/result.js";
 import {
   normalizePiThinkingLevel,
   PI_THINKING_LEVELS,
@@ -162,27 +164,75 @@ export function fromRegistryEntry(entry: RegistryEntry): TaskControlRecord {
   };
 }
 
+function backendFromChildRef(
+  child: ChildRef,
+  fallbackHandle: RegistryEntry["handle"],
+  fallbackPaneId: string | undefined,
+): ExecutionBackend {
+  switch (child.kind) {
+    case "durable":
+      return "durable";
+    case "sdk":
+      return "sdk";
+    case "terminal-pi":
+    case "terminal-claude":
+      if (child.handle) return child.handle.backend;
+      if (child.backend && child.backend !== "terminal") return child.backend;
+      return fallbackHandle?.backend ?? (fallbackPaneId ? "tmux" : "sdk");
+    default:
+      return assertNever(child);
+  }
+}
+
 export function fromHistoryEntry(entry: TaskSessionHistoryEntry): TaskControlRecord {
-  const backend = inferBackend(entry.backend, entry.handle, entry.paneId);
+  const decoded = decodeTaskRecord(entry);
+  if (!decoded.ok) {
+    const backend = inferBackend(entry.backend, entry.handle, entry.paneId);
+    return {
+      id: entry.id,
+      agentType: entry.agentType,
+      description: entry.description,
+      sessionName: entry.sessionName,
+      conversationId: entry.conversationId,
+      backend,
+      cwd: entry.cwd,
+      dir: entry.dir,
+      sessionRef: entry.sessionRef,
+      runtime: entry.runtime ?? "pi",
+      claudeSessionFile: claudeTranscriptPath(entry),
+      exitSentinelPath: exitSentinelPath(entry, backend),
+      rawStatus: entry.rawStatus,
+      resultValid: entry.resultValid,
+      startedAt: entry.startedAt,
+      completedAt: entry.completedAt,
+      source: "history",
+      status: entry.status,
+    };
+  }
+  const record = decoded.value;
+  const backend = backendFromChildRef(record.child, entry.handle, entry.paneId);
+  const completedAt = record.state.status === "running" ? undefined : record.state.completedAt;
+  const rawStatus = record.state.status === "running" ? undefined : record.state.rawStatus;
+  const resultValid = record.state.status === "running" ? undefined : record.state.resultValid;
   return {
-    id: entry.id,
-    agentType: entry.agentType,
-    description: entry.description,
-    sessionName: entry.sessionName,
+    id: record.id,
+    agentType: record.agentType ?? entry.agentType,
+    description: record.description ?? entry.description,
+    sessionName: record.sessionName ?? entry.sessionName,
     conversationId: entry.conversationId,
     backend,
-    cwd: entry.cwd,
-    dir: entry.dir,
+    cwd: record.cwd,
+    dir: record.dir ?? entry.dir,
     sessionRef: entry.sessionRef,
-    runtime: entry.runtime ?? "pi",
+    runtime: record.child.kind === "terminal-claude" ? "claude" : "pi",
     claudeSessionFile: claudeTranscriptPath(entry),
     exitSentinelPath: exitSentinelPath(entry, backend),
-    rawStatus: entry.rawStatus,
-    resultValid: entry.resultValid,
-    startedAt: entry.startedAt,
-    completedAt: entry.completedAt,
+    rawStatus,
+    resultValid,
+    startedAt: record.startedAt ?? entry.startedAt,
+    completedAt,
     source: "history",
-    status: entry.status,
+    status: record.state.status,
   };
 }
 

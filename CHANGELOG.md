@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-05
+
+### Added
+
+- **Durable child spend accounting:** durable subagent token and cost usage (including `cacheReadTokens` and `cacheWriteTokens`) is recorded into the parent Pi session via `pi.appendUsage()` (Pi 1.8.0+) on completion, failure, cancellation, and post-restart recovery, netting against already-booked entries so cumulative ledgers are never double-counted.
+- **Durable tool-call guard seam:** installs a `pi-task-tool-guard` extension hooking `ToolTask.beforeTool` so parent extensions (such as `safety`) can register headless fail-closed tool guards via `Symbol.for("pi-task.durable-tool-guards")` (`registerDurableToolGuard`) without package coupling or extension load-order dependence, evaluated against each durable child's resolved `cwd` before intent and execution.
+
 ## [0.19.0] - 2026-12-02
 
 ### Fixed

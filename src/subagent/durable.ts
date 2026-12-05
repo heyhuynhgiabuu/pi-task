@@ -37,6 +37,23 @@ import {
 } from "./durable-parent-tools.js";
 import { acquireDurableStoreLock, isDurableStoreLockedError } from "./durable-store-lock.js";
 import {
+  DURABLE_TOOL_GUARD_EXTENSION_NAME,
+  DURABLE_TOOL_GUARDS_SLOT,
+  evaluateDurableToolGuards,
+  registerDurableToolGuard,
+  type DurableToolGuard,
+  type DurableToolGuardInput,
+  type DurableToolGuardResult,
+} from "./durable-tool-guard.js";
+export {
+  DURABLE_TOOL_GUARD_EXTENSION_NAME,
+  DURABLE_TOOL_GUARDS_SLOT,
+  registerDurableToolGuard,
+  type DurableToolGuard,
+  type DurableToolGuardInput,
+  type DurableToolGuardResult,
+};
+import {
   AGENTS_TOOL_NAME,
   agentsParametersSchema,
   agentsToolDescription,
@@ -689,6 +706,30 @@ export async function openDurableHarness(
       callerTaskId ? callerTaskId(conversationId) : Promise.resolve(undefined),
     );
     registry.install(durable.defineExtension({ name: "pi-task-agent-messaging", tools: [agentsTool] }));
+    registry.install(
+      durable.defineExtension({
+        name: DURABLE_TOOL_GUARD_EXTENSION_NAME,
+        hooks: [
+          durable.hook(durable.ToolTask, {
+            beforeTool: async (call, api, context) => {
+              const agentState = await api.snapshot(durable.AgentDoc, api.conversationId, context);
+              const cwd = agentState?.cwd ?? process.cwd();
+              const input =
+                call.arguments && typeof call.arguments === "object" && !Array.isArray(call.arguments)
+                  ? (call.arguments as Record<string, unknown>)
+                  : {};
+              return evaluateDurableToolGuards({
+                toolName: call.name,
+                toolCallId: call.id,
+                input,
+                cwd,
+                conversationId: String(api.conversationId),
+              });
+            },
+          }),
+        ],
+      }),
+    );
     // One process owns a store: pi-durable has no cross-process locking, and
     // `harness.resume()` below would rerun another live process's work.
     const releaseLock = await acquireDurableStoreLock(databasePath);
@@ -1231,6 +1272,9 @@ export interface DurableUsageTotals {
   totalTokens: number;
   /** Provider-computed cost when known; 0 otherwise. */
   costTotal: number;
+  /** Absent in usage persisted by pi-task 0.19.0 and earlier. */
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
 }
 
 export interface DurableUsage {
@@ -1267,6 +1311,8 @@ function bucketTotals(
       outputTokens: usage.output,
       totalTokens: usage.totalTokens,
       costTotal: usage.cost?.total ?? 0,
+      cacheReadTokens: usage.cacheRead ?? 0,
+      cacheWriteTokens: usage.cacheWrite ?? 0,
     };
   }
   return totals;
@@ -1279,8 +1325,10 @@ function sumTotals(entries: DurableUsageTotals[]): DurableUsageTotals {
       outputTokens: sum.outputTokens + entry.outputTokens,
       totalTokens: sum.totalTokens + entry.totalTokens,
       costTotal: sum.costTotal + entry.costTotal,
+      cacheReadTokens: (sum.cacheReadTokens ?? 0) + (entry.cacheReadTokens ?? 0),
+      cacheWriteTokens: (sum.cacheWriteTokens ?? 0) + (entry.cacheWriteTokens ?? 0),
     }),
-    { inputTokens: 0, outputTokens: 0, totalTokens: 0, costTotal: 0 },
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0, costTotal: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
   );
 }
 

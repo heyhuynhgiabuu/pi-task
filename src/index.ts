@@ -653,6 +653,7 @@ export default function (pi: ExtensionAPI) {
         pi,
         piDir,
         sessionId,
+        sessionEntries: () => ctx.sessionManager.getEntries(),
         onStoreFailure: (databasePath, error) => {
           // Common with several sessions open: another one holds that store.
           ignoreStaleExtensionCtx(() =>

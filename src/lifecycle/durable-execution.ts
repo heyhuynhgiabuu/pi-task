@@ -31,6 +31,7 @@ import {
   runDurableTask,
 } from "../subagent/durable.js";
 import { fallbackSuccessNotice } from "../model-failover.js";
+import { recordChildSpend } from "./child-spend.js";
 import {
   acquireDurableStoreLock,
   durableOwnerLivenessOf,
@@ -297,6 +298,8 @@ export async function resumeDurableAfterRestart(deps: {
     toolUses: number,
     error: unknown,
   ) => void;
+  /** The parent session's entries, to net recovered spend against what it already holds. */
+  sessionEntries?: () => readonly unknown[];
   onTaskSettled?: (
     taskId: string,
     history: TaskSessionHistoryEntry | undefined,
@@ -309,6 +312,14 @@ export async function resumeDurableAfterRestart(deps: {
 }): Promise<ReadonlySet<string>> {
   const { pi, piDir, sessionId } = deps;
   const durableTaskIds = new Set<string>();
+  const bookRecoveredSpend = (taskId: string, usage: DurableUsage | undefined) => {
+    if (!deps.sessionEntries) return;
+    try {
+      recordChildSpend(pi, deps.sessionEntries(), taskId, usage);
+    } catch {
+      // Spend accounting must not change a recovered task's outcome.
+    }
+  };
   // Opening a store claims it for this process (one owner per store), so only
   // the stores holding this session's own running work are opened; any other
   // session's store is left to that session. Unattributed work in an opened
@@ -468,6 +479,7 @@ export async function resumeDurableAfterRestart(deps: {
       }
     },
     onRecovered: (taskId, output, usage) => {
+      bookRecoveredSpend(taskId, usage);
       const history = owned(taskId);
       if (history === "other-session" || (history && history.status !== "running")) return;
       const modelUsed =
@@ -535,6 +547,7 @@ export async function resumeDurableAfterRestart(deps: {
       );
     },
     onCancelled: (taskId, reason, usage) => {
+      bookRecoveredSpend(taskId, usage);
       const timeoutLimitMs = timedOutRecovered.get(taskId);
       const timedOut = timeoutLimitMs !== undefined;
       const phase = timedOut ? "timeout" as const : "cancelled" as const;
@@ -572,6 +585,7 @@ export async function resumeDurableAfterRestart(deps: {
       );
     },
     onFailed: (taskId, reason, usage) => {
+      bookRecoveredSpend(taskId, usage);
       const history = owned(taskId);
       if (history === "other-session" || (history && history.status !== "running")) return;
       if (history) {
@@ -1014,6 +1028,13 @@ export async function executeDurableTask({
         retry_count: retryCount,
         ...(lastRetryReason !== undefined ? { last_retry_reason: lastRetryReason } : {}),
       };
+  const bookSpend = (usage: DurableUsage | undefined) => {
+    try {
+      recordChildSpend(pi, ctx.sessionManager.getEntries(), id, usage);
+    } catch {
+      // Spend accounting must not change a task's outcome (the ctx may be stale).
+    }
+  };
   const runUntimed = (continueOnly: boolean) =>
     (runTaskOverride ?? runDurableTask)({
       piDir,
@@ -1037,7 +1058,10 @@ export async function executeDurableTask({
       // An empty body adds no section, matching the terminal backends.
       instructions: agent.body.trim() ? agent.body : undefined,
       readonly: agent.readonly,
-      onTerminalUsage: (usage) => { terminalUsage = usage; },
+      onTerminalUsage: (usage) => {
+        terminalUsage = usage;
+        bookSpend(usage);
+      },
       onRequestId: noteAttemptRequestId,
       onFailover: (event) => {
         try {
@@ -1094,6 +1118,7 @@ export async function executeDurableTask({
       const output = result.fallback && result.answer.trim()
         ? `${result.answer}\n\n${fallbackSuccessNotice(result.fallback.model, result.fallback.trail)}`
         : result.answer;
+      bookSpend(result.usage);
       return {
         output,
         usage: result.usage,

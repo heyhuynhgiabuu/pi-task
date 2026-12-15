@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-16
+
+### Added
+
+- **Durable image processing & auto-fitting (Pi 1.10.0+):** durable children now wire `createNodePiImages()` (falling back to Photon when available) into `createCodingTools({ images })` and `createFitImagesExtension(processor)` so `read` transcodes BMP/WebP/large images cleanly and keeps context-window image payloads bounded while remaining backward-compatible with Pi `>=1.5.0`.
+
+### Changed
+
+- **Pi 1.10.0 SDK dependency bump:** updated `@earendil-works/pi-schema` in `dependencies` to `^1.10.0` (kept as a runtime dependency so standalone `pi install` works without host aliasing) and bumped all `@earendil-works/*` `devDependencies` to `1.10.0`, preserving `peerDependencies` at `>=1.5.0`.
+
+### Fixed
+
+- **Chord `Context` subpath import:** updated `Context` type imports in `src/subagent/durable.ts` and `src/subagent/durable-parent-tools.ts` to `@earendil-works/chord/context` for `@earendil-works/chord@1.10.0`.
+- **Fast-mode `disableContinuation` forwarding:** `buildFastBaseOptions` now forwards `options?.disableContinuation` to match `pi-ai@1.10.0` `buildBaseOptions`.
+- **Durable `/model` thinking clamp:** switching a durable child onto a model that does not support `"off"` (such as Astra / `llama.cpp` models with restricted `thinkingLevelMap`) now clamps via `clampThinkingLevel(model, currentThinking)` instead of hardcoding `"off"`.
+
 ## [0.20.0] - 2026-12-05
 
 ### Added

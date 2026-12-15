@@ -25,7 +25,7 @@
 import { pathToFileURL } from "node:url";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 
 export const BRIDGE_EXTENSION_NAME = "pi-task-parent-tools";

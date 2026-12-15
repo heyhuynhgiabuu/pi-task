@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -702,6 +702,144 @@ test("durable model and thinking changes reach the child's next request, not the
     releaseResult();
     if (run) await run.catch(() => {});
     if (handle) await handle.harness.close(handle.context);
+    rmSync(piDir, { recursive: true, force: true });
+  }
+});
+
+test("durable /model clamps thinking level when target model disallows off (e.g. gpt-6.3-astra)", async () => {
+  const piDir = mkdtempSync(join(tmpdir(), "pi-task-durable-model-clamp-"));
+  const models = createModels();
+  const faux = fauxProvider({
+    models: [
+      { id: "faux-base", reasoning: false },
+      { id: "faux-astra", reasoning: true },
+    ],
+  });
+  faux.models[1].thinkingLevelMap = {
+    off: null,
+    minimal: null,
+    low: "low",
+    medium: "medium",
+    high: "high",
+    xhigh: "xhigh",
+    max: "max",
+  };
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall("bash", { command: "true" })], { stopReason: "toolUse" }),
+    fauxAssistantMessage("Second turn complete."),
+  ]);
+  models.setProvider(faux.provider);
+  const requests: Array<{ model: string | undefined; reasoning: string | undefined }> = [];
+  let reachedModelGate!: () => void;
+  let releaseGate!: () => void;
+  const modelGateReached = new Promise<void>((resolve) => { reachedModelGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const originalStreamSimple = models.streamSimple.bind(models);
+  let gated = false;
+  models.streamSimple = (model, context, options) => {
+    requests.push({
+      model: model.id,
+      reasoning: (options as { reasoning?: string } | undefined)?.reasoning,
+    });
+    const stream = originalStreamSimple(model, context, options);
+    if (gated) return stream;
+    gated = true;
+    const originalResult = stream.result.bind(stream);
+    stream.result = async () => {
+      reachedModelGate();
+      await gate;
+      return originalResult();
+    };
+    return stream;
+  };
+  const modelFactory = () => models;
+  let conversationId: string | undefined;
+  let run: ReturnType<typeof runDurableTask> | undefined;
+  let handle: Awaited<ReturnType<typeof openDurableHarness>> | undefined;
+  try {
+    run = runDurableTask({
+      piDir,
+      taskId: "astra-clamp-task",
+      task: "Run on base model first.",
+      model: `${faux.provider.id}/faux-base`,
+      models: modelFactory,
+      onSubmitted: (id) => { conversationId = id; },
+    });
+    await Promise.race([
+      modelGateReached,
+      run.then(() => assert.fail("the task ended before reaching its first request")),
+    ]);
+
+    const switched = await executeDurableChildBuiltinCommand(
+      piDir,
+      "astra-clamp-task",
+      command("model", `${faux.provider.id}/faux-astra`),
+      { models: modelFactory },
+    );
+    assert.equal(switched.level, "info", switched.message);
+
+    releaseGate();
+    await run;
+
+    assert.deepEqual(requests, [
+      { model: "faux-base", reasoning: undefined },
+      { model: "faux-astra", reasoning: "low" },
+    ], "switching onto a model that disallows off must send the clamped low reasoning level");
+
+    handle = await openDurableHarness(piDir, { models: modelFactory });
+    const conversation = await handle.harness.conversation(conversationId as never, handle.context);
+    assert.ok(conversation);
+    const agent = await conversation.agent(handle.context);
+    assert.deepEqual(agent.model, { provider: faux.provider.id, modelId: "faux-astra" });
+    assert.equal(agent.thinkingLevel, "low", "must clamp to lowest supported level instead of hardcoding off");
+  } finally {
+    releaseGate();
+    if (run) await run.catch(() => {});
+    if (handle) await handle.harness.close(handle.context);
+    rmSync(piDir, { recursive: true, force: true });
+  }
+});
+
+test("durable harness wires pi-images so durable read converts BMP images without error", async () => {
+  const piDir = mkdtempSync(join(tmpdir(), "pi-task-durable-images-"));
+  const bmpPath = join(piDir, "pixel.bmp");
+  // Valid 1x1 24-bit BMP (58 bytes): processor-less CodingTools rejects BMP, while pi-images converts it to PNG.
+  const bmp = Buffer.from(
+    "424d3a0000000000000036000000280000000100000001000000010018000000000004000000000000000000000000000000000000000000ff00",
+    "hex",
+  );
+  writeFileSync(bmpPath, bmp);
+  const models = createModels();
+  const faux = fauxProvider({ models: [{ id: "faux-img", reasoning: false }] });
+  let seenImageMime: string | undefined;
+  let seenToolError: boolean | undefined;
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall("read", { path: bmpPath })], { stopReason: "toolUse" }),
+    (context) => {
+      for (const msg of context.messages) {
+        if (msg.role !== "toolResult") continue;
+        seenToolError = msg.isError;
+        for (const block of msg.content) {
+          if (block.type === "image") seenImageMime = block.mimeType;
+        }
+      }
+      return fauxAssistantMessage("Read image ok.");
+    },
+  ]);
+  models.setProvider(faux.provider);
+  const modelFactory = () => models;
+  try {
+    const result = await runDurableTask({
+      piDir,
+      cwd: piDir,
+      taskId: "durable-bmp-read-task",
+      task: "Read the BMP image.",
+      models: modelFactory,
+    });
+    assert.equal(result.answer, "Read image ok.");
+    assert.equal(seenToolError, false, "read tool must succeed on BMP when pi-images is wired");
+    assert.equal(seenImageMime, "image/png", "pi-images must transcode BMP to provider-safe PNG");
+  } finally {
     rmSync(piDir, { recursive: true, force: true });
   }
 });

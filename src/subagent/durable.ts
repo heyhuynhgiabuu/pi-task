@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { readTaskSessionHistory } from "../conversation.js";
 import { decodeTaskRecord } from "../domain/lifecycle.js";
 import { assertNever } from "../domain/result.js";
@@ -74,7 +74,7 @@ import type {
 type DurableModule = typeof import("@earendil-works/pi-durable");
 
 type DurableHarness = import("@earendil-works/pi-durable").Harness;
-type ChordContext = import("@earendil-works/chord").Context;
+type ChordContext = import("@earendil-works/chord/context").Context;
 type ConversationId = import("@earendil-works/pi-durable").ConversationId;
 type EntryId = import("@earendil-works/pi-durable").EntryId;
 type ConversationRetryPolicy = import("@earendil-works/pi-durable").ConversationRetryPolicy;
@@ -645,6 +645,52 @@ export class DurableTaskTimeoutError extends Error {
   }
 }
 
+type DurableImageProcessor = import("@earendil-works/pi-durable/tools").ImageProcessor;
+
+let cachedImageProcessorPromise: Promise<DurableImageProcessor | undefined> | undefined;
+
+/**
+ * Load an image processor for durable child `read` and `fit-images` hooks.
+ * Prefers `pi-images` (pi-durable >= 1.8.0, lazy unref'd worker) and falls back
+ * to Photon (pi-durable >= 1.5.0) or none so older peer hosts still load.
+ */
+function loadDurableImageProcessor(): Promise<DurableImageProcessor | undefined> {
+  cachedImageProcessorPromise ??= (async () => {
+    try {
+      const mod = await import("@earendil-works/pi-durable/images/pi-images/node");
+      if (typeof mod.createNodePiImages === "function") {
+        return await mod.createNodePiImages();
+      }
+    } catch {
+      // Older pi-durable (<1.8.0) without pi-images; try Photon fallback below.
+    }
+    try {
+      const mod = await import("@earendil-works/pi-durable/images/node");
+      if (typeof mod.createNodePhotonImages === "function") {
+        return await mod.createNodePhotonImages();
+      }
+    } catch {
+      // No native/WASM image processor available; fall back to processor-less CodingTools.
+    }
+    return undefined;
+  })();
+  return cachedImageProcessorPromise;
+}
+
+async function loadDurableFitImagesExtension(
+  processor: DurableImageProcessor,
+): Promise<import("@earendil-works/pi-durable").Extension | undefined> {
+  try {
+    const mod = await import("@earendil-works/pi-durable/images/fit");
+    if (typeof mod.createFitImagesExtension === "function") {
+      return mod.createFitImagesExtension(processor);
+    }
+  } catch {
+    // pi-durable <1.6.0 does not ship images/fit.
+  }
+  return undefined;
+}
+
 /**
  * Open (once per database) the harness that runs durable subagent tasks.
  * `modelRegistry` is Pi's live model/auth bridge; later opens refresh the
@@ -678,7 +724,13 @@ export async function openDurableHarness(
       import("@earendil-works/chord/context"),
     ]);
     const { NodeExecutionEnv } = await import("@earendil-works/pi-durable/env/node");
-    const { CodingTools } = await import("@earendil-works/pi-durable/tools");
+    const toolsMod = await import("@earendil-works/pi-durable/tools");
+    const images = await loadDurableImageProcessor();
+    const codingTools =
+      images && typeof toolsMod.createCodingTools === "function"
+        ? toolsMod.createCodingTools({ images })
+        : toolsMod.CodingTools;
+    const fitImagesExtension = images ? await loadDurableFitImagesExtension(images) : undefined;
     const fallbackModels =
       options.models || options.modelRegistry
         ? undefined
@@ -692,7 +744,8 @@ export async function openDurableHarness(
           (model) => runtimeFast.current && matchesFastModel(model),
         );
     const registry = durable.createRegistry();
-    registry.install(CodingTools);
+    registry.install(codingTools);
+    if (fitImagesExtension) registry.install(fitImagesExtension);
     const parentToolBridge = await loadDurableParentToolBridge();
     if (parentToolBridge) registry.install(durable.defineExtension({
       name: parentToolBridge.name,
@@ -811,7 +864,7 @@ export async function openDurableHarness(
       runsDoc,
       usageDoc: durable.UsageDoc,
       toolRegistrations: [
-        ...(CodingTools.tools ?? []),
+        ...(codingTools.tools ?? []),
         ...(parentToolBridge?.tools ?? []),
         agentsTool,
       ],
@@ -2564,14 +2617,16 @@ export async function executeDurableChildBuiltinCommand(
       }
       const modelRef = { provider: model.provider, modelId: model.id };
       const supportedLevels = durableThinkingLevels(model);
+      const currentThinking = (agent.thinkingLevel as DurableThinkingLevel | undefined) ?? "off";
+      const clampedThinking = clampThinkingLevel(model, currentThinking);
       const configured = await configureActiveDurableChild(
         handle,
         conversation,
         taskId,
         {
           model: modelRef,
-          ...(!supportedLevels.includes(agent.thinkingLevel as DurableThinkingLevel)
-            ? { thinkingLevel: "off" as const }
+          ...(!supportedLevels.includes(currentThinking)
+            ? { thinkingLevel: clampedThinking }
             : {}),
         },
       );

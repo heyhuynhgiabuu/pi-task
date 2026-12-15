@@ -302,6 +302,7 @@ test("configured fast models preserve native options and add only priority", () 
     reasoning: "high" as const,
     maxTokens: 20_000,
     apiKey: "test-key",
+    disableContinuation: true,
     env: { HTTPS_PROXY: "http://proxy.test" },
     websocketConnectTimeoutMs: 12_345,
     onProviderStreamEvent: async () => {},

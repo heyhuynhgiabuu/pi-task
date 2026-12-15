@@ -56,15 +56,15 @@
     }
   },
   "dependencies": {
-    "@earendil-works/pi-schema": "1.5.0"
+    "@earendil-works/pi-schema": "^1.10.0"
   },
   "devDependencies": {
-    "@earendil-works/chord": "1.5.0",
-    "@earendil-works/pi-ai": "1.5.0",
-    "@earendil-works/pi-coding-agent": "1.5.0",
-    "@earendil-works/pi-durable": "1.5.0",
-    "@earendil-works/pi-schema": "1.5.0",
-    "@earendil-works/pi-tui": "1.5.0",
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
+    "@earendil-works/pi-schema": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "^20.0.0",
     "tsx": "^4.20.6",
     "typescript": "^7.0.2"

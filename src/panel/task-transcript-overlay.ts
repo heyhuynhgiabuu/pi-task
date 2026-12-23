@@ -809,8 +809,12 @@ export class TaskTranscriptOverlay implements Component, Focusable {
 
   render(width: number): string[] {
     // Theme colors can resolve after a terminal report or change with appearance.
-    this.bgStart = this.resolveOverlayBackground();
-    this.allowedBgEscapes = this.resolveAllowedBackgrounds();
+    const bgStart = this.resolveOverlayBackground();
+    const allowedBgEscapes = this.resolveAllowedBackgrounds();
+    // Since Pi 1.11 a Box keeps its painted rows until it is told that its background changed.
+    if (bgStart !== this.bgStart || allowedBgEscapes.join() !== this.allowedBgEscapes.join()) this.box.invalidate();
+    this.bgStart = bgStart;
+    this.allowedBgEscapes = allowedBgEscapes;
     // The parent transcript re-emits its own kitty image escapes whenever it
     // scrolls or repaints (image lines live in its cached render); each new
     // placement draws above overlay text, so re-clear every frame while the

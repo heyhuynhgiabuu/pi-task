@@ -54,6 +54,41 @@ export {
   type DurableToolGuardResult,
 };
 import {
+  DURABLE_TOOL_RESULT_EXTENSION_NAME,
+  DURABLE_TOOL_RESULT_HOOKS_SLOT,
+  registerDurableToolResultHook,
+  runDurableAfterToolHook,
+  type DurableJsonValue,
+  type DurableToolControl,
+  type DurableToolDiagnostic,
+  type DurableToolExecutionResult,
+  type DurableToolResultErrorPolicy,
+  type DurableToolResultHook,
+  type DurableToolResultHookEntry,
+  type DurableToolResultHookFn,
+  type DurableToolResultHookInput,
+  type DurableToolResultHookReturn,
+  type DurableToolResultPayload,
+  type DurableToolResultPhase,
+} from "./durable-tool-result.js";
+export {
+  DURABLE_TOOL_RESULT_EXTENSION_NAME,
+  DURABLE_TOOL_RESULT_HOOKS_SLOT,
+  registerDurableToolResultHook,
+  type DurableJsonValue,
+  type DurableToolControl,
+  type DurableToolDiagnostic,
+  type DurableToolExecutionResult,
+  type DurableToolResultErrorPolicy,
+  type DurableToolResultHook,
+  type DurableToolResultHookEntry,
+  type DurableToolResultHookFn,
+  type DurableToolResultHookInput,
+  type DurableToolResultHookReturn,
+  type DurableToolResultPayload,
+  type DurableToolResultPhase,
+};
+import {
   AGENTS_TOOL_NAME,
   agentsParametersSchema,
   agentsToolDescription,
@@ -779,6 +814,20 @@ export async function openDurableHarness(
                 conversationId: String(api.conversationId),
               });
             },
+          }),
+        ],
+      }),
+    );
+    registry.install(
+      durable.defineExtension({
+        name: DURABLE_TOOL_RESULT_EXTENSION_NAME,
+        hooks: [
+          durable.hook(durable.ToolTask, {
+            afterTool: (call, result, api, context) =>
+              runDurableAfterToolHook(call, result, String(api.conversationId), async () => {
+                const agentState = await api.snapshot(durable.AgentDoc, api.conversationId, context);
+                return agentState?.cwd;
+              }),
           }),
         ],
       }),
@@ -1962,7 +2011,7 @@ export async function runDurableTask(input: {
   let submissionAdmitted = false;
   let conversationIdle = false;
   let abortRequested = false;
-  let abortPromise: Promise<void> | undefined;
+  let abortPromise: Promise<unknown> | undefined;
   let abortFailure: unknown;
   const requestAbort = () => {
     abortRequested = true;

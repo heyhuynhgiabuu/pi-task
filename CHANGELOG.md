@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-24
+
+### Added
+
+- **Durable tool-result hook seam:** installs a `pi-task-tool-result` extension hooking `ToolTask.afterTool` so parent extensions can register headless post-tool hooks via `Symbol.for("pi-task.durable-tool-result-hooks")` (`registerDurableToolResultHook`) with ordered `"transform"` → `"redact"` phases, full-replacement payload semantics, and fail-closed default error handling without package coupling or extension load-order dependence. Covers settled `ToolResultEntry` / `NestedCallDoc` payloads and recovery/abort harness results (transient `LiveDoc` streaming progress emitted before settlement is out of scope).
+
+### Fixed
+
+- **Pi 1.11.0 types:** `Conversation.abort()` now resolves with a result, which broke the type-check of `src/subagent/durable.ts`.
+- **Child transcript colors after a theme change:** a Pi 1.11.0 `Box` no longer notices that its background function paints differently, so the open child view kept the old surface color. It is now repainted when the colors change.
+
 ## [0.21.0] - 2026-12-16
 
 ### Added
